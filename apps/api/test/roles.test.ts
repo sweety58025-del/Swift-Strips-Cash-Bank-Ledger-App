@@ -53,4 +53,16 @@ describe("server role permissions", () => {
     const accounts = await request(app).get("/vendors").set("x-test-role", "ACCOUNTS");
     expect(accounts.status).toBe(200);
   });
+
+  it("rejects x-test-role outside the test environment", async () => {
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = "development";
+    const development = await request(app).get("/dashboard/summary").set("x-test-role", "OWNER");
+    expect(development.status).toBe(401);
+
+    process.env.NODE_ENV = "production";
+    const production = await request(app).get("/dashboard/summary").set("x-test-role", "OWNER");
+    expect(production.status).toBe(401);
+    process.env.NODE_ENV = previous;
+  });
 });

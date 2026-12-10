@@ -1,16 +1,20 @@
 import pg from "pg";
+import bcrypt from "bcryptjs";
 
 const { Pool } = pg;
 
 async function main() {
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
   const now = new Date();
+  const ownerPasswordHash = process.env.SEED_OWNER_PASSWORD
+    ? await bcrypt.hash(process.env.SEED_OWNER_PASSWORD, 12)
+    : "$2b$12$seed-placeholder";
 
   await pool.query(`
     INSERT INTO "User" ("id","email","passwordHash","name","role","totpEnabled","active","createdAt","updatedAt")
-    VALUES ('seed-owner','owner@swiftstrips.in','$2b$12$seed-placeholder','Owner','OWNER',true,true,$1,$1)
-    ON CONFLICT ("email") DO NOTHING
-  `, [now]);
+    VALUES ('seed-owner','owner@swiftstrips.in',$1,'Owner','OWNER',false,true,$2,$2)
+    ON CONFLICT ("email") DO UPDATE SET "passwordHash"=EXCLUDED."passwordHash","updatedAt"=CURRENT_TIMESTAMP
+  `, [ownerPasswordHash, now]);
 
   await pool.query(`
     INSERT INTO "BankAccount" ("id","name","bankName","accountNo","active","createdAt","updatedAt")

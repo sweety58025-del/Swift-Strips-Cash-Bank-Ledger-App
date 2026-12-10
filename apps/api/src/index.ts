@@ -182,6 +182,18 @@ app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_r
   const openApprovals = BigInt((await pool.query(`SELECT COALESCE(COUNT(*),0) AS count FROM "Reversal" WHERE "state"='REQUESTED'`)).rows[0].count);
   const disputed = BigInt((await pool.query(`SELECT COALESCE(COUNT(*),0) AS count FROM "Vendor" WHERE "status"='DISPUTED'`)).rows[0].count);
   const activity = (await pool.query(`SELECT "id","action","entity","entityId","timestamp" FROM "AuditLog" ORDER BY "timestamp" DESC LIMIT 8`)).rows;
+  const oldestPending = await pool.query(`
+    SELECT COALESCE(MAX(EXTRACT(DAY FROM CURRENT_TIMESTAMP - t."date")),0)::integer AS days
+    FROM "BankTransfer" t
+    WHERE t."state"!='REVERSED' AND t."isReversal"=false
+      AND EXISTS (
+        SELECT 1 FROM "Vendor" v
+        WHERE v."id"=t."vendorId"
+          AND COALESCE((SELECT SUM(x."amountPaise") FROM "BankTransfer" x WHERE x."vendorId"=v."id" AND x."state"!='REVERSED' AND x."isReversal"=false),0)
+            - COALESCE((SELECT SUM(c."amountPaise") FROM "CashReceipt" c WHERE c."vendorId"=v."id" AND c."state"!='REVERSED' AND c."isReversal"=false),0) != 0
+      )
+  `);
+  const oldestPendingDays = Number(oldestPending.rows[0]?.days ?? 0);
   res.json({
     asOf: new Date().toISOString(),
     vendorsOweUsPaise: vendorsOweUs.toString(),
@@ -192,6 +204,7 @@ app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_r
     exchangesThisMonth: count.toString(),
     vendorPositions: positions,
     needsAttention: { undistributedReceipts: undistributed.toString(), openApprovals: openApprovals.toString(), disputedVendors: disputed.toString() },
+    oldestPendingBalanceDays: oldestPendingDays,
     recentActivity: activity,
   });
 });
