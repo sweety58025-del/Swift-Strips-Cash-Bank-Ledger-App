@@ -10,6 +10,7 @@
     "db:migrate": "tsx prisma/pre-migrate-vendor-accounts.ts && prisma migrate deploy",
     "db:seed": "tsx prisma/seed.ts",
     "db:seed:demo": "tsx prisma/seed-demo.ts",
+    "db:seed:owner": "tsx prisma/seed-owner.ts",
     "db:import:vendors": "tsx src/import-vendors.ts",
     "db:generate": "prisma generate"
   },

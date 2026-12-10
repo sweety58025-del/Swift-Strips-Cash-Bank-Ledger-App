@@ -1,0 +1,56 @@
+services:
+  - type: pserv
+    name: swift-ledger-api
+    runtime: docker
+    region: singapore
+    plan: 0.5c-512mb
+    dockerContext: ./apps/api
+    dockerfilePath: ./apps/api/Dockerfile
+    initialDeployHook: npm run db:seed:owner
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: swift-ledger-db
+          property: connectionString
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "10000"
+      - key: JWT_ACCESS_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      - key: VENDOR_ACCOUNT_ENCRYPTION_KEY
+        generateValue: true
+      - key: VENDOR_ACCOUNT_HASH_SALT
+        generateValue: true
+      - key: SEED_OWNER_EMAIL
+        value: owner@swiftstrips.in
+      - key: SEED_OWNER_NAME
+        value: Owner
+      - key: SEED_OWNER_PASSWORD
+        sync: false
+
+  - type: web
+    name: swift-ledger-web
+    runtime: docker
+    region: singapore
+    plan: free
+    dockerContext: ./apps/web
+    dockerfilePath: ./apps/web/Dockerfile
+    healthCheckPath: /
+    envVars:
+      - key: API_UPSTREAM
+        fromService:
+          type: pserv
+          name: swift-ledger-api
+          property: hostport
+
+databases:
+  - name: swift-ledger-db
+    databaseName: swift_ledger
+    user: swift_ledger_user
+    region: singapore
+    plan: 0.1c-256mb
+    diskSizeGB: 15
+    ipAllowList: []

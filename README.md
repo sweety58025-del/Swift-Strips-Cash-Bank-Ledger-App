@@ -1,7 +1,7 @@
 # Swift Cash Ledger
 
 <div align="center">
-  <img src="./swift_logo.png" alt="Swift Strips India Private Limited" width="180" />
+  <img src="./apps/web/public/swift_logo.png" alt="Swift Strips India Private Limited" width="180" />
 </div>
 
 Private cash-and-bank ledger for Swift Strips India Pvt. Ltd.
@@ -61,4 +61,14 @@ New users are required to configure an authenticator app on first sign-in. The s
 
 Password reset requests are stored only for active accounts and always return the same acknowledgement. Owners can review pending requests through `GET /api/admin/password-reset-requests` and mark a request handled with `POST /api/admin/password-reset-requests/:id/handled`. This is a manual owner workflow; no reset email is sent.
 
-Apply the authentication tables with the normal API migration process before deploying the updated API.
+Apply authentication schema changes with `npm run db:migrate -w apps/api` before a manual API deployment. The Render Docker service applies migrations before startup.
+
+## Deploy to Render
+
+The repository includes a Render Blueprint in [`render.yaml`](./render.yaml). Push the repository to GitHub, then in Render choose **New → Blueprint**, connect this repository and the `main` branch, and apply the Blueprint. It creates a web frontend, private API, and private PostgreSQL database in Singapore. The API runs migrations before starting; the initial-deploy hook creates an Owner account without demo ledger entries.
+
+Render will prompt for `SEED_OWNER_PASSWORD`. Set a unique password of at least 16 characters, save it in a password manager, and remove this environment variable after the first successful deployment. The Owner must enroll an authenticator app on first sign-in.
+
+The Blueprint uses paid plans for the API and PostgreSQL; the private API accepts traffic only from Render's private network, and the free PostgreSQL plan expires. The frontend is on the free web plan and may sleep when idle; upgrade it for always-on use. Keep the generated `VENDOR_ACCOUNT_ENCRYPTION_KEY` and `VENDOR_ACCOUNT_HASH_SALT` unchanged across deploys and backups. Losing either can make stored bank-account data unusable. Do not run the demo seed against production.
+
+After deployment, open the frontend URL shown in Render and verify `/api/health` returns `{"status":"ok",...}`. The UI proxies `/api` over Render's private network, so the browser uses one origin for the app and its secure session cookie; the API itself has no public URL.

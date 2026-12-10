@@ -2,6 +2,8 @@ CREATE TYPE "VendorSource" AS ENUM ('TALLY_IMPORT', 'MANUAL');
 CREATE TYPE "VendorAliasKind" AS ENUM ('TALLY_LEDGER');
 ALTER TYPE "VendorStatus" ADD VALUE IF NOT EXISTS 'NEEDS_REVIEW';
 
+ALTER TABLE "Vendor" ADD COLUMN IF NOT EXISTS "accountNoHashLegacy" TEXT;
+
 ALTER TABLE "Vendor"
   ADD COLUMN "tallyLedgerName" TEXT,
   ADD COLUMN "displayName" TEXT,

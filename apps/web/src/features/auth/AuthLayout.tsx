@@ -2,14 +2,13 @@ import { useRef, type PointerEvent, type ReactNode } from "react";
 import {
   Check, ChevronDown, ClipboardCheck, KeyRound, Monitor, Moon, ShieldCheck, Sun,
 } from "lucide-react";
-import swiftLogo from "../../../../../swift_logo.png";
 import "./auth.css";
 
 export type ThemePreference = "light" | "dark" | "system";
 const copyrightYear = new Date().getFullYear();
 
 function BrandMark({ small = false }: { small?: boolean }) {
-  return <img className={`auth-brand-mark ${small ? "small" : ""}`} src={swiftLogo} alt="" />;
+  return <img className={`auth-brand-mark ${small ? "small" : ""}`} src="/swift_logo.png" alt="" />;
 }
 
 function PreviewCard() {

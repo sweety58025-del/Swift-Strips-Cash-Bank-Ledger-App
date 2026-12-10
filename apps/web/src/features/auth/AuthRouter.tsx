@@ -4,7 +4,6 @@ import {
   AlertCircle, ArrowLeft, ArrowRight, Check, CheckCircle2, Clipboard, Download,
   Eye, EyeOff, KeyRound, LockKeyhole, ShieldCheck,
 } from "lucide-react";
-import swiftLogo from "../../../../../swift_logo.png";
 import AuthLayout, { type ThemePreference } from "./AuthLayout";
 
 type AuthView = "login" | "totp" | "recovery" | "setup" | "recovery-codes" | "forgot" | "locked";
@@ -292,7 +291,7 @@ export default function AuthRouter({
 
       {view === "login" && (
         <section className="auth-card" aria-labelledby="auth-heading">
-          <div className="auth-form-logo" aria-hidden="true"><img src={swiftLogo} alt="" /></div>
+          <div className="auth-form-logo" aria-hidden="true"><img src="/swift_logo.png" alt="" /></div>
           <h1 id="auth-heading">Welcome back</h1>
           <p className="auth-card-subtitle">Sign in to your Swift Strips finance workspace.</p>
           {error && <div className="auth-alert" role="alert" aria-live="polite"><AlertCircle size={16} /><span>{error}</span>{retryable && <button className="auth-link" type="button" onClick={() => loginForm.current?.requestSubmit()}>Retry</button>}</div>}
