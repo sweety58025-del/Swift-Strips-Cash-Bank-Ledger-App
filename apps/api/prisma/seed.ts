@@ -67,8 +67,8 @@ async function main() {
   await pool.query(`
     INSERT INTO "CashDistribution" ("id","receiptId","custodyId","amountPaise","date","handedTo","acknowledged","state","idempotencyKey","createdAt","updatedAt")
     VALUES
-      ('dist-office','receipt-a','custody-office',1500000,$1,'Office Custodian',true,'APPROVED','seed-dist-office',$1,$1),
-      ('dist-home','receipt-a','custody-home',500000,$1,'Owner',true,'APPROVED','seed-dist-home',$1,$1)
+      ('dist-office','receipt-a','custody-office',1500000,$1,'Office Custodian',true,'ACKNOWLEDGED','seed-dist-office',$1,$1),
+      ('dist-home','receipt-a','custody-home',500000,$1,'Owner',true,'ACKNOWLEDGED','seed-dist-home',$1,$1)
     ON CONFLICT ("idempotencyKey") DO NOTHING
   `, [now]);
 

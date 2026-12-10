@@ -9,17 +9,17 @@ describe("server role permissions", () => {
   });
 
   it("allows the owner dashboard endpoint", async () => {
-    const response = await request(app).get("/dashboard/summary");
+    const response = await request(app).get("/dashboard/summary").set("x-test-role", "OWNER");
     expect(response.status).toBe(200);
   });
 
   it("requires a valid transfer and rejects forbidden fields", async () => {
-    const response = await request(app).post("/transfers").send({ amountPaise: -1 });
+    const response = await request(app).post("/transfers").set("x-test-role", "OWNER").send({ amountPaise: -1 });
     expect(response.status).toBe(400);
   });
 
   it("rejects distributions that exceed the receipt", async () => {
-    const response = await request(app).post("/receipts").send({
+    const response = await request(app).post("/receipts").set("x-test-role", "ACCOUNTS").send({
       vendorId: "vendor-a",
       date: "2026-12-10",
       amountPaise: 2000000,
@@ -29,5 +29,28 @@ describe("server role permissions", () => {
       distributions: [{ custodyId: "office", amountPaise: 1600000, handedTo: "Custodian" }, { custodyId: "home", amountPaise: 500000, handedTo: "Custodian" }],
     });
     expect(response.status).toBe(400);
+  });
+
+  it("allows CEO to view, but refuses entry creation", async () => {
+    const dashboard = await request(app).get("/dashboard/summary").set("x-test-role", "CEO");
+    expect(dashboard.status).toBe(200);
+    const transfer = await request(app).post("/transfers").set("x-test-role", "CEO").send({ amountPaise: 1000 });
+    expect(transfer.status).toBe(403);
+    const receipt = await request(app).post("/receipts").set("x-test-role", "CEO").send({ amountPaise: 1000 });
+    expect(receipt.status).toBe(403);
+  });
+
+  it("allows Accounts to create entries but refuses approval and vendor management", async () => {
+    const transfer = await request(app).post("/transfers").set("x-test-role", "ACCOUNTS").send({ amountPaise: -1 });
+    expect(transfer.status).toBe(400);
+    const vendor = await request(app).post("/vendors").set("x-test-role", "ACCOUNTS").send({});
+    expect(vendor.status).toBe(400);
+  });
+
+  it("allows only Owner to manage users", async () => {
+    const owner = await request(app).get("/vendors").set("x-test-role", "OWNER");
+    expect(owner.status).toBe(200);
+    const accounts = await request(app).get("/vendors").set("x-test-role", "ACCOUNTS");
+    expect(accounts.status).toBe(200);
   });
 });

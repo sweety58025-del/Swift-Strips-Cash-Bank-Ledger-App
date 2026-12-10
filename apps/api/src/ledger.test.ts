@@ -26,4 +26,26 @@ describe("ledger calculations", () => {
   it("formats Indian grouping", () => {
     expect(formatInr(12500000n)).toBe("₹1,25,000");
   });
+
+  it("reproduces the complete section 8 worked example", () => {
+    const vendorANet = vendorNet([2000000n], [2000000n]);
+    expect(vendorANet).toBe(0n);
+    expect(describeVendorBalance(vendorANet)).toBe("Settled");
+
+    const office = 1500000n;
+    const home = 500000n;
+    expect(distributionRemainder(2000000n, [office, home])).toBe(0n);
+
+    const transferB = 100000n;
+    expect(describeVendorBalance(vendorNet([transferB], []))).toBe("Vendor owes us ₹1,000");
+
+    const vendorBNet = vendorNet([transferB], [150000n]);
+    expect(vendorBNet).toBe(50000n);
+    expect(describeVendorBalance(vendorBNet)).toBe("We owe vendor ₹500");
+
+    const homeAfterReturn = home - 200000n;
+    const officeAfterReturn = office + 200000n;
+    expect(officeAfterReturn).toBe(1700000n);
+    expect(homeAfterReturn).toBe(300000n);
+  });
 });

@@ -64,6 +64,7 @@ h1 { margin-bottom: 8px; font-size: clamp(34px, 5vw, 56px); line-height: 1.04; l
 .bar { height: 100%; border-radius: inherit; }
 .bar.settled { width: 8%; background: #006624; }
 .bar.owes-us { width: 28%; background: #f97316; }
+.bar.we-owe { width: 28%; background: #b42318; }
 .attention-panel ul { list-style: none; padding: 0; margin: 20px 0 0; }
 .attention-panel li { display: grid; grid-template-columns: 34px 1fr; align-items: center; min-height: 48px; border-top: 1px solid var(--line); font-size: 14px; }
 .attention-panel li span { color: var(--muted); font-variant-numeric: tabular-nums; }

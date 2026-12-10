@@ -19,17 +19,47 @@ enum VendorStatus {
   ARCHIVED
 }
 
-enum EntryState {
+enum BankTransferStatus {
+  DRAFT
+  POSTED
+  REVERSED
+}
+
+enum CashReceiptStatus {
   DRAFT
   POSTED
   PARTLY_DISTRIBUTED
   FULLY_DISTRIBUTED
   REVERSED
+}
+
+enum DistributionStatus {
+  PENDING_ACKNOWLEDGEMENT
+  ACKNOWLEDGED
+}
+
+enum ApprovalState {
   REQUESTED
   APPROVED
   REJECTED
+}
+
+enum ExchangeStatus {
+  OPEN
+  MATCHED
+  DISPUTED
+}
+
+enum DayCloseState {
+  OPEN
   COUNTED
-  CLOSED
+  APPROVED
+}
+
+enum AdjustmentStatus {
+  REQUESTED
+  APPROVED
+  REJECTED
 }
 
 model User {
@@ -93,9 +123,11 @@ model BankTransfer {
   invoiceNo      String?
   remarks        String?
   proofUrl       String?
-  state          EntryState @default(POSTED)
-  reversalId     String?
-  reversal       Reversal? @relation("OriginalTransfer", fields: [reversalId], references: [id])
+  state          BankTransferStatus @default(POSTED)
+  isReversal     Boolean @default(false)
+  reversesId     String?
+  reverses       BankTransfer? @relation("TransferReversal", fields: [reversesId], references: [id])
+  reversedBy     BankTransfer[] @relation("TransferReversal")
   idempotencyKey String @unique
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
@@ -117,9 +149,11 @@ model CashReceipt {
   purpose        String
   proofUrl       String?
   remarks        String?
-  state          EntryState @default(PARTLY_DISTRIBUTED)
-  reversalId     String?
-  reversal       Reversal? @relation("OriginalReceipt", fields: [reversalId], references: [id])
+  state          CashReceiptStatus @default(PARTLY_DISTRIBUTED)
+  isReversal     Boolean @default(false)
+  reversesId     String?
+  reverses       CashReceipt? @relation("ReceiptReversal", fields: [reversesId], references: [id])
+  reversedBy     CashReceipt[] @relation("ReceiptReversal")
   idempotencyKey String @unique
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
@@ -151,7 +185,7 @@ model CashDistribution {
   handedTo       String
   acknowledgement String?
   acknowledged   Boolean  @default(false)
-  state          EntryState @default(REQUESTED)
+  state          DistributionStatus @default(PENDING_ACKNOWLEDGEMENT)
   idempotencyKey String @unique
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
@@ -176,14 +210,51 @@ model Reversal {
   id          String   @id @default(cuid())
   requesterId String
   reason      String
-  state       EntryState @default(REQUESTED)
+  state       ApprovalState @default(REQUESTED)
   entityType  String
   entityId    String
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
   requester   User @relation(fields: [requesterId], references: [id])
-  transfers   BankTransfer[] @relation("OriginalTransfer")
-  receipts    CashReceipt[] @relation("OriginalReceipt")
+}
+
+model Adjustment {
+  id             String           @id @default(cuid())
+  targetType     String
+  targetId       String
+  amountPaise    BigInt
+  reason         String
+  supportingNote String
+  requesterId    String
+  approverId     String?
+  status         AdjustmentStatus @default(REQUESTED)
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+}
+
+model Exchange {
+  id          String         @id @default(cuid())
+  vendorId    String
+  status      ExchangeStatus @default(OPEN)
+  purpose     String
+  transferIds String[]
+  receiptIds  String[]
+  notes       String?
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+}
+
+model DayClose {
+  id             String        @id @default(cuid())
+  date           DateTime      @unique
+  status         DayCloseState @default(OPEN)
+  countedPaise   BigInt?
+  systemPaise    BigInt?
+  differencePaise BigInt?
+  countedById    String?
+  approvedById   String?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
 }
 
 model AuditLog {
