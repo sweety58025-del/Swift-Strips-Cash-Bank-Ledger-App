@@ -7,8 +7,10 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "test": "vitest run",
-    "db:migrate": "prisma migrate dev",
+    "db:migrate": "tsx prisma/pre-migrate-vendor-accounts.ts && prisma migrate deploy",
     "db:seed": "tsx prisma/seed.ts",
+    "db:seed:demo": "tsx prisma/seed-demo.ts",
+    "db:import:vendors": "tsx src/import-vendors.ts",
     "db:generate": "prisma generate"
   },
   "prisma": {
@@ -20,6 +22,7 @@
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
+    "exceljs": "^4.4.0",
     "express": "^5.3.0",
     "helmet": "^9.0.0",
     "jsonwebtoken": "^9.0.3",

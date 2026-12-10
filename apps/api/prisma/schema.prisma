@@ -14,9 +14,19 @@ enum Role {
 
 enum VendorStatus {
   ACTIVE
+  NEEDS_REVIEW
   DISPUTED
   BLOCKED
   ARCHIVED
+}
+
+enum VendorSource {
+  TALLY_IMPORT
+  MANUAL
+}
+
+enum VendorAliasKind {
+  TALLY_LEDGER
 }
 
 enum BankTransferStatus {
@@ -112,21 +122,61 @@ model AuthPasswordResetRequest {
 }
 
 model Vendor {
-  id                 String       @id @default(cuid())
-  name               String
-  phone              String       @unique
-  bankHolder         String
+  id              String       @id @default(cuid())
+  tallyLedgerName String?      @unique
+  displayName     String
+  legalName       String?
+  phone           String?      @unique
+  gstin           String?      @unique
+  pan             String?
+  rawGstin        String?
+  rawPan          String?
+  addressLine     String?
+  city            String?
+  state           String?
+  pincode         String?
+  country         String?
+  placeOfSupply   String?
+  source          VendorSource @default(MANUAL)
+  importedAt      DateTime?
+  reviewFlags     String[]     @default([])
+  status          VendorStatus @default(ACTIVE)
+  notes           String?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+  bankAccounts    VendorBankAccount[]
+  aliases         VendorAlias[]
+  transfers       BankTransfer[]
+  receipts        CashReceipt[]
+}
+
+model VendorBankAccount {
+  id                 String   @id @default(cuid())
+  vendorId           String
+  label              String
   bankName           String
   accountNoEncrypted String
+  accountNoHash      String
   accountNoLast4     String
   ifsc               String
-  gstinPan           String?
-  status             VendorStatus @default(ACTIVE)
-  notes              String?
-  createdAt          DateTime     @default(now())
-  updatedAt          DateTime     @updatedAt
+  isDefault          Boolean  @default(false)
+  active             Boolean  @default(true)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+  vendor             Vendor   @relation(fields: [vendorId], references: [id])
   transfers          BankTransfer[]
-  receipts           CashReceipt[]
+
+  @@unique([vendorId, label])
+  @@unique([ifsc, accountNoHash])
+  @@index([vendorId, active])
+}
+
+model VendorAlias {
+  id       String          @id @default(cuid())
+  vendorId String
+  alias    String          @unique
+  kind     VendorAliasKind
+  vendor   Vendor          @relation(fields: [vendorId], references: [id])
 }
 
 model BankAccount {
@@ -145,6 +195,7 @@ model BankAccount {
 model BankTransfer {
   id             String   @id @default(cuid())
   vendorId       String
+  vendorBankAccountId String
   bankAccountId  String
   userId         String
   date           DateTime
@@ -163,11 +214,13 @@ model BankTransfer {
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
   vendor         Vendor @relation(fields: [vendorId], references: [id])
+  vendorBankAccount VendorBankAccount @relation(fields: [vendorBankAccountId], references: [id])
   bankAccount    BankAccount @relation(fields: [bankAccountId], references: [id])
   user           User @relation(fields: [userId], references: [id])
 
   @@unique([bankAccountId, utr])
   @@index([vendorId, date])
+  @@index([vendorBankAccountId, date])
 }
 
 model CashReceipt {
