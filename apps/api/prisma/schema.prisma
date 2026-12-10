@@ -78,6 +78,37 @@ model User {
   transfers    BankTransfer[]
   receipts     CashReceipt[]
   reversals    Reversal[]
+  recoveryCodes AuthRecoveryCode[]
+  handledResetRequests AuthPasswordResetRequest[]
+}
+
+model AuthRecoveryCode {
+  id        String    @id @default(cuid())
+  userId    String
+  codeHash  String    @unique
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, usedAt])
+}
+
+model AuthLoginAttempt {
+  key            String   @id
+  failedAttempts Int      @default(0)
+  lockedUntil    DateTime?
+  updatedAt      DateTime @updatedAt
+}
+
+model AuthPasswordResetRequest {
+  id          String    @id @default(cuid())
+  email       String
+  requestedAt DateTime  @default(now())
+  handledAt   DateTime?
+  handledById String?
+  handledBy   User?     @relation(fields: [handledById], references: [id], onDelete: SetNull)
+
+  @@index([handledAt, requestedAt])
 }
 
 model Vendor {

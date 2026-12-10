@@ -8,17 +8,24 @@ import jwt from "jsonwebtoken";
 import { generateSecret, generateURI, verify } from "otplib";
 import pg from "pg";
 import { z } from "zod";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import QRCode from "qrcode";
 import { describeVendorBalance, distributionRemainder } from "./ledger";
 
 const app = express();
 const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL ?? "postgresql://swift:swift@localhost:5432/swift_ledger",
 });
+const dummyPasswordHash = bcrypt.hashSync(randomBytes(32).toString("hex"), 12);
 app.use(helmet());
 app.use(cors({ origin: process.env.WEB_ORIGIN ?? "http://localhost:5173", credentials: true }));
 app.use(express.json({ limit: "2mb" }));
 app.use(cookieParser());
+app.use("/auth", (_req, res, next) => {
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  next();
+});
 
 export type Role = "OWNER" | "CEO" | "ACCOUNTS";
 
@@ -31,7 +38,65 @@ declare global {
 }
 
 function signAccess(user: Express.Request["user"] & object) {
-  return jwt.sign(user, process.env.JWT_ACCESS_SECRET ?? "development-access-secret-at-least-32", { expiresIn: "15m" });
+  return jwt.sign({ ...user, tokenType: "access" }, process.env.JWT_ACCESS_SECRET ?? "development-access-secret-at-least-32", { expiresIn: "15m" });
+}
+
+type AuthChallenge = { id: string; role: Role; email: string; scope: "auth_totp" | "auth_setup" };
+
+function signChallenge(user: Express.Request["user"] & object, scope: AuthChallenge["scope"]) {
+  return jwt.sign({ ...user, scope }, process.env.JWT_ACCESS_SECRET ?? "development-access-secret-at-least-32", { expiresIn: "10m" });
+}
+
+function verifyChallenge(token: string, scope: AuthChallenge["scope"]): AuthChallenge | null {
+  try {
+    const payload = jwt.verify(token, process.env.JWT_ACCESS_SECRET ?? "development-access-secret-at-least-32") as AuthChallenge;
+    if (payload.scope !== scope || !payload.id || !payload.email || !["OWNER", "CEO", "ACCOUNTS"].includes(payload.role)) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function issueSession(res: Response, user: Express.Request["user"] & object) {
+  res.cookie("access_token", signAccess(user), { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "strict", maxAge: 15 * 60 * 1000 });
+}
+
+function loginAttemptKey(email: string, ip: string | undefined) {
+  return createHmac("sha256", process.env.JWT_ACCESS_SECRET ?? "development-access-secret-at-least-32").update(`${email.toLowerCase()}\0${ip ?? "unknown"}`).digest("hex");
+}
+
+async function retryAfter(key: string) {
+  const result = await pool.query(`SELECT "lockedUntil" FROM "AuthLoginAttempt" WHERE "key"=$1`, [key]);
+  const lockedUntil = result.rows[0]?.lockedUntil as Date | undefined;
+  return lockedUntil && lockedUntil.getTime() > Date.now() ? Math.ceil((lockedUntil.getTime() - Date.now()) / 1000) : 0;
+}
+
+async function recordAuthFailure(key: string) {
+  const result = await pool.query(
+    `INSERT INTO "AuthLoginAttempt" ("key","failedAttempts","lockedUntil","updatedAt")
+     VALUES ($1,1,NULL,CURRENT_TIMESTAMP)
+     ON CONFLICT ("key") DO UPDATE SET "failedAttempts"="AuthLoginAttempt"."failedAttempts"+1,"updatedAt"=CURRENT_TIMESTAMP
+     RETURNING "failedAttempts"`,
+    [key],
+  );
+  const failedAttempts = Number(result.rows[0].failedAttempts);
+  if (failedAttempts >= 5) {
+    await pool.query(`UPDATE "AuthLoginAttempt" SET "lockedUntil"=CURRENT_TIMESTAMP + INTERVAL '15 minutes',"updatedAt"=CURRENT_TIMESTAMP WHERE "key"=$1`, [key]);
+    return { retryAfterSeconds: 15 * 60, attemptsRemaining: 0 };
+  }
+  return { retryAfterSeconds: 0, attemptsRemaining: 5 - failedAttempts };
+}
+
+async function clearAuthFailures(key: string) {
+  await pool.query(`DELETE FROM "AuthLoginAttempt" WHERE "key"=$1`, [key]);
+}
+
+function recoveryCodeHash(userId: string, code: string) {
+  return createHmac("sha256", process.env.JWT_ACCESS_SECRET ?? "development-access-secret-at-least-32").update(`${userId}:${code.toUpperCase()}`).digest("hex");
+}
+
+function makeRecoveryCodes() {
+  return Array.from({ length: 10 }, () => randomBytes(6).toString("base64url").slice(0, 8).toUpperCase());
 }
 
 function authenticate(req: Request, res: Response, next: NextFunction) {
@@ -44,8 +109,9 @@ function authenticate(req: Request, res: Response, next: NextFunction) {
   const token = req.cookies?.access_token;
   if (!token) return res.status(401).json({ error: "Authentication required" });
   try {
-    const payload = jwt.verify(token, process.env.JWT_ACCESS_SECRET ?? "development-access-secret-at-least-32") as Express.Request["user"];
-    req.user = payload;
+    const payload = jwt.verify(token, process.env.JWT_ACCESS_SECRET ?? "development-access-secret-at-least-32") as Express.Request["user"] & { tokenType?: string; scope?: string };
+    if (payload.scope || (payload.tokenType && payload.tokenType !== "access")) return res.status(401).json({ error: "Session expired" });
+    req.user = { id: payload.id, role: payload.role, email: payload.email };
     next();
   } catch {
     res.status(401).json({ error: "Session expired" });
@@ -74,53 +140,176 @@ app.get("/health", (_req, res) => res.json({ status: "ok", timestamp: new Date()
 app.post("/auth/login", async (req, res) => {
   const parsed = z.object({ email: z.string().email(), password: z.string().min(8) }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  const attemptKey = loginAttemptKey(parsed.data.email, req.ip);
+  const lockedFor = await retryAfter(attemptKey);
+  if (lockedFor > 0) return res.status(429).json({ error: "Too many attempts. Try again later.", retryAfterSeconds: lockedFor });
   const result = await pool.query(`SELECT "id","email","name","role","passwordHash","totpEnabled","totpSecret","active" FROM "User" WHERE "email"=$1`, [parsed.data.email.toLowerCase()]);
   const user = result.rows[0];
-  if (!user?.active || !(await bcrypt.compare(parsed.data.password, user.passwordHash))) {
+  const passwordMatches = await bcrypt.compare(parsed.data.password, user?.passwordHash ?? dummyPasswordHash);
+  if (!user?.active || !passwordMatches) {
+    const { retryAfterSeconds } = await recordAuthFailure(attemptKey);
     await audit(undefined, "FAILED_LOGIN", "User", undefined, null, null, req.ip);
+    if (retryAfterSeconds > 0) return res.status(429).json({ error: "Too many attempts. Try again later.", retryAfterSeconds });
     return res.status(401).json({ error: "Invalid credentials" });
   }
-  if (user.totpEnabled) return res.json({ requiresTotp: true, challenge: signAccess({ id: user.id, role: user.role, email: user.email }) });
-  res.cookie("access_token", signAccess({ id: user.id, role: user.role, email: user.email }), { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "strict", maxAge: 15 * 60 * 1000 });
-  await audit(user.id, "LOGIN", "User", user.id, null, null, req.ip);
-  res.json({ authenticated: true, role: user.role, name: user.name });
+  if (user.totpEnabled) return res.json({ requiresTotp: true, challenge: signChallenge({ id: user.id, role: user.role, email: user.email }, "auth_totp") });
+  return res.json({ requiresSetup: true, challenge: signChallenge({ id: user.id, role: user.role, email: user.email }, "auth_setup") });
 });
 
 app.post("/auth/totp", async (req, res) => {
   const parsed = z.object({ challenge: z.string(), code: z.string().regex(/^\d{6}$/) }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
-  let payload: any;
-  try { payload = jwt.verify(parsed.data.challenge, process.env.JWT_ACCESS_SECRET ?? "development-access-secret-at-least-32"); }
-  catch { return res.status(401).json({ error: "Invalid challenge" }); }
-  const result = await pool.query(`SELECT "totpSecret","totpEnabled","active" FROM "User" WHERE "id"=$1`, [payload.id]);
+  const payload = verifyChallenge(parsed.data.challenge, "auth_totp");
+  if (!payload) return res.status(401).json({ error: "Invalid challenge" });
+  const attemptKey = loginAttemptKey(payload.email, req.ip);
+  const lockedFor = await retryAfter(attemptKey);
+  if (lockedFor > 0) return res.status(429).json({ error: "Too many attempts. Try again later.", retryAfterSeconds: lockedFor });
+  const result = await pool.query(`SELECT "totpSecret","totpEnabled","active","role","email" FROM "User" WHERE "id"=$1`, [payload.id]);
   const user = result.rows[0];
-  if (!user?.active || !user.totpEnabled) return res.status(401).json({ error: "Invalid TOTP code" });
+  if (!user?.active || !user.totpEnabled || user.role !== payload.role || user.email !== payload.email) return res.status(401).json({ error: "Invalid TOTP code" });
   const resultTotp = await verify({ secret: user.totpSecret, token: parsed.data.code });
-  if (!resultTotp.valid) return res.status(401).json({ error: "Invalid TOTP code" });
-  res.cookie("access_token", signAccess({ id: payload.id, role: payload.role, email: payload.email }), { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "strict", maxAge: 15 * 60 * 1000 });
+  if (!resultTotp.valid) {
+    const { retryAfterSeconds, attemptsRemaining } = await recordAuthFailure(attemptKey);
+    if (retryAfterSeconds > 0) return res.status(429).json({ error: "Too many attempts. Try again later.", retryAfterSeconds });
+    return res.status(401).json({ error: "Invalid TOTP code", attemptsRemaining });
+  }
+  await clearAuthFailures(attemptKey);
+  issueSession(res, { id: payload.id, role: payload.role, email: payload.email });
   await audit(payload.id, "TOTP_LOGIN", "User", payload.id, null, null, req.ip);
   res.json({ authenticated: true, role: payload.role });
 });
 
-app.post("/auth/totp/setup", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
-  const secret = generateSecret();
-  const uri = generateURI({ issuer: "Swift Cash Ledger", label: req.user?.email ?? "user", secret });
-  await pool.query(`UPDATE "User" SET "totpSecret"=$1,"totpEnabled"=false,"updatedAt"=CURRENT_TIMESTAMP WHERE "id"=$2`, [secret, req.user?.id]);
-  await audit(req.user?.id, "TOTP_SETUP_STARTED", "User", req.user?.id);
-  res.json({ secret, uri });
+app.post("/auth/recovery", async (req, res) => {
+  const parsed = z.object({ challenge: z.string(), code: z.string().length(8) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  const payload = verifyChallenge(parsed.data.challenge, "auth_totp");
+  if (!payload) return res.status(401).json({ error: "Invalid recovery code" });
+  const attemptKey = loginAttemptKey(payload.email, req.ip);
+  const lockedFor = await retryAfter(attemptKey);
+  if (lockedFor > 0) return res.status(429).json({ error: "Too many attempts. Try again later.", retryAfterSeconds: lockedFor });
+  const account = await pool.query(`SELECT "role","email","active","totpEnabled" FROM "User" WHERE "id"=$1`, [payload.id]);
+  if (!account.rows[0]?.active || !account.rows[0]?.totpEnabled || account.rows[0].role !== payload.role || account.rows[0].email !== payload.email) {
+    return res.status(401).json({ error: "Invalid recovery code" });
+  }
+  const codeHash = recoveryCodeHash(payload.id, parsed.data.code);
+  const used = await pool.query(
+    `UPDATE "AuthRecoveryCode" SET "usedAt"=CURRENT_TIMESTAMP
+     WHERE "userId"=$1 AND "codeHash"=$2 AND "usedAt" IS NULL RETURNING "id"`,
+    [payload.id, codeHash],
+  );
+  if (!used.rowCount) {
+    const { retryAfterSeconds, attemptsRemaining } = await recordAuthFailure(attemptKey);
+    if (retryAfterSeconds > 0) return res.status(429).json({ error: "Too many attempts. Try again later.", retryAfterSeconds });
+    return res.status(401).json({ error: "Invalid recovery code", attemptsRemaining });
+  }
+  await clearAuthFailures(attemptKey);
+  issueSession(res, { id: payload.id, role: account.rows[0].role, email: account.rows[0].email });
+  await audit(payload.id, "RECOVERY_CODE_LOGIN", "User", payload.id, null, null, req.ip);
+  res.json({ authenticated: true });
 });
 
-app.post("/auth/totp/enable", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
-  const parsed = z.object({ code: z.string().regex(/^\d{6}$/) }).safeParse(req.body);
+app.post("/auth/totp/setup", async (req, res) => {
+  const parsed = z.object({ challenge: z.string().optional() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
-  const result = await pool.query(`SELECT "totpSecret" FROM "User" WHERE "id"=$1`, [req.user?.id]);
-  const secret = result.rows[0]?.totpSecret;
-  if (!secret) return res.status(400).json({ error: "Start TOTP setup first" });
-  const verified = await verify({ secret, token: parsed.data.code });
-  if (!verified.valid) return res.status(400).json({ error: "Invalid TOTP code" });
-  await pool.query(`UPDATE "User" SET "totpEnabled"=true,"updatedAt"=CURRENT_TIMESTAMP WHERE "id"=$1`, [req.user?.id]);
-  await audit(req.user?.id, "TOTP_ENABLED", "User", req.user?.id);
-  res.json({ enabled: true });
+  let userId: string | undefined;
+  let userEmail: string | undefined;
+  let userRole: Role | undefined;
+  if (parsed.data.challenge) {
+    const payload = verifyChallenge(parsed.data.challenge, "auth_setup");
+    if (!payload) return res.status(401).json({ error: "Invalid setup session" });
+    userId = payload.id;
+    userEmail = payload.email;
+    userRole = payload.role;
+  } else {
+    authenticate(req, res, () => undefined);
+    userId = req.user?.id;
+    userEmail = req.user?.email;
+    userRole = req.user?.role;
+    if (!userId) return;
+  }
+  const account = await pool.query(`SELECT "active","totpEnabled","role","email" FROM "User" WHERE "id"=$1`, [userId]);
+  if (!account.rows[0]?.active || account.rows[0]?.totpEnabled || account.rows[0].role !== userRole || account.rows[0].email !== userEmail) {
+    return res.status(403).json({ error: "Two-factor setup is unavailable" });
+  }
+  const secret = generateSecret();
+  const uri = generateURI({ issuer: "Swift Cash Ledger", label: userEmail ?? "user", secret });
+  const qrCode = await QRCode.toDataURL(uri, { margin: 1, width: 240 });
+  await pool.query(`UPDATE "User" SET "totpSecret"=$1,"totpEnabled"=false,"updatedAt"=CURRENT_TIMESTAMP WHERE "id"=$2`, [secret, userId]);
+  await audit(userId, "TOTP_SETUP_STARTED", "User", userId);
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ secret, uri, qrCode });
+});
+
+app.post("/auth/totp/enable", async (req, res) => {
+  const parsed = z.object({ challenge: z.string().optional(), code: z.string().regex(/^\d{6}$/) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  let userId: string | undefined;
+  let userRole: Role | undefined;
+  let userEmail: string | undefined;
+  if (parsed.data.challenge) {
+    const payload = verifyChallenge(parsed.data.challenge, "auth_setup");
+    if (!payload) return res.status(401).json({ error: "Invalid setup session" });
+    userId = payload.id;
+    userRole = payload.role;
+    userEmail = payload.email;
+  } else {
+    authenticate(req, res, () => undefined);
+    userId = req.user?.id;
+    userRole = req.user?.role;
+    userEmail = req.user?.email;
+    if (!userId || !userRole || !userEmail) return;
+  }
+  const recoveryCodes = makeRecoveryCodes();
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query(`SELECT "totpSecret","totpEnabled","active","role","email" FROM "User" WHERE "id"=$1 FOR UPDATE`, [userId]);
+    if (!result.rows[0]?.active || result.rows[0]?.totpEnabled || result.rows[0].role !== userRole || result.rows[0].email !== userEmail) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ error: "Two-factor setup is unavailable" });
+    }
+    const secret = result.rows[0]?.totpSecret;
+    if (!secret) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "Start TOTP setup first" });
+    }
+    const verified = await verify({ secret, token: parsed.data.code });
+    if (!verified.valid) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "Invalid TOTP code" });
+    }
+    await client.query(`UPDATE "User" SET "totpEnabled"=true,"updatedAt"=CURRENT_TIMESTAMP WHERE "id"=$1`, [userId]);
+    for (const code of recoveryCodes) {
+      await client.query(`INSERT INTO "AuthRecoveryCode" ("id","userId","codeHash","createdAt") VALUES ($1,$2,$3,CURRENT_TIMESTAMP)`, [`recovery-${randomUUID()}`, userId, recoveryCodeHash(userId, code)]);
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  issueSession(res, { id: userId, role: userRole, email: userEmail });
+  await audit(userId, "TOTP_ENABLED", "User", userId);
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ enabled: true, authenticated: true, recoveryCodes });
+});
+
+app.post("/auth/password-reset-request", async (req, res) => {
+  const parsed = z.object({ email: z.string().email() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  await pool.query(
+    `INSERT INTO "AuthPasswordResetRequest" ("id","email","requestedAt")
+     SELECT $1,"email",CURRENT_TIMESTAMP FROM "User"
+     WHERE LOWER("email")=$2 AND "active"=true
+       AND NOT EXISTS (
+         SELECT 1 FROM "AuthPasswordResetRequest"
+         WHERE LOWER("email")=$2 AND "requestedAt">CURRENT_TIMESTAMP-INTERVAL '24 hours'
+       )`,
+    [`reset-${randomUUID()}`, parsed.data.email.toLowerCase()],
+  );
+  res.setHeader("Cache-Control", "no-store");
+  res.status(202).json({ accepted: true });
 });
 
 app.post("/admin/users", requireRole("OWNER"), async (req, res) => {
@@ -148,6 +337,27 @@ app.patch("/admin/users/:id", requireRole("OWNER"), async (req, res) => {
     [parsed.data.role ?? null, parsed.data.active ?? null, entryId]);
   await audit(req.user?.id, "UPDATE_USER", "User", entryId, before, parsed.data);
   res.json({ id: entryId, updated: true });
+});
+
+app.get("/admin/password-reset-requests", requireRole("OWNER"), async (_req, res) => {
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  const result = await pool.query(
+    `SELECT "id","email","requestedAt" FROM "AuthPasswordResetRequest"
+     WHERE "handledAt" IS NULL ORDER BY "requestedAt" DESC LIMIT 50`,
+  );
+  res.json({ items: result.rows });
+});
+
+app.post("/admin/password-reset-requests/:id/handled", requireRole("OWNER"), async (req, res) => {
+  const requestId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+  const result = await pool.query(
+    `UPDATE "AuthPasswordResetRequest" SET "handledAt"=CURRENT_TIMESTAMP,"handledById"=$1
+     WHERE "id"=$2 AND "handledAt" IS NULL RETURNING "id"`,
+    [req.user?.id, requestId],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Reset request not found" });
+  await audit(req.user?.id, "HANDLE_PASSWORD_RESET_REQUEST", "AuthPasswordResetRequest", requestId, null, null, req.ip);
+  res.json({ handled: true, id: requestId });
 });
 
 app.post("/auth/logout", (_req, res) => {

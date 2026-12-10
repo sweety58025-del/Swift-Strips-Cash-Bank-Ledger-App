@@ -74,6 +74,7 @@ h1 { margin-bottom: 8px; font-size: clamp(34px, 5vw, 56px); line-height: 1.04; l
 .login-card input, .exchange-form input, .exchange-form select { min-height: 44px; border: 1px solid var(--line); border-radius: 10px; padding: 0 12px; background: white; color: var(--ink); }
 .error-box, .success-box, .warning-box, .split-check { border-radius: 12px; padding: 14px 16px; font-size: 14px; }
 .error-box { background: #feeceb; color: #8f1d14; border: 1px solid #f2b8b5; }
+.session-error-banner { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 16px 24px 0; }
 .success-box { background: #eaf7ee; color: #006624; border: 1px solid #b7dfc1; }
 .warning-box { background: #fff2df; color: #7a4a00; border: 1px solid #f5d3a2; }
 .page-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 24px; }

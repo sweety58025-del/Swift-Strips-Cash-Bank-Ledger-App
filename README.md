@@ -1,5 +1,9 @@
 # Swift Cash Ledger
 
+<div align="center">
+  <img src="./swift_logo.png" alt="Swift Strips India Private Limited" width="180" />
+</div>
+
 Private cash-and-bank ledger for Swift Strips India Pvt. Ltd.
 
 ## Defaults for the initial build
@@ -50,3 +54,11 @@ cd apps/api && npm run build
 ```bash
 cd apps/web && npm run build
 ```
+
+## Authentication operations
+
+New users are required to configure an authenticator app on first sign-in. The setup flow displays ten one-time recovery codes; only keyed hashes are stored. Failed password, TOTP, and recovery-code attempts are rate-limited per account and source address, with a 15-minute lock after five failures.
+
+Password reset requests are stored only for active accounts and always return the same acknowledgement. Owners can review pending requests through `GET /api/admin/password-reset-requests` and mark a request handled with `POST /api/admin/password-reset-requests/:id/handled`. This is a manual owner workflow; no reset email is sent.
+
+Apply the authentication tables with the normal API migration process before deploying the updated API.
