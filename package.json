@@ -12,9 +12,14 @@
     "db:migrate": "npm run db:migrate -w apps/api",
     "db:seed": "npm run db:seed -w apps/api",
     "db:seed:demo": "npm run db:seed:demo -w apps/api",
+    "db:seed:owner": "npm run db:seed:owner -w apps/api",
     "db:import:vendors": "npm run db:import:vendors -w apps/api --"
   },
   "devDependencies": {
     "concurrently": "^9.2.5"
+  },
+  "dependencies": {
+    "@supabase/ssr": "^0.12.7",
+    "@supabase/supabase-js": "^2.120.0"
   }
 }
