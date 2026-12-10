@@ -1,3 +1,4 @@
+import "dotenv/config";
 import express, { NextFunction, Request, Response } from "express";
 import cors from "cors";
 import helmet from "helmet";
@@ -154,16 +155,32 @@ app.post("/auth/logout", (_req, res) => {
   res.json({ authenticated: false });
 });
 
+app.get("/auth/me", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
+  const result = await pool.query(`SELECT "id","email","name","role","totpEnabled" FROM "User" WHERE "id"=$1 AND "active"=true`, [req.user?.id]);
+  if (!result.rowCount) return res.status(401).json({ error: "User is inactive" });
+  res.json(result.rows[0]);
+});
+
 app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_req, res) => {
   const vendorResult = await pool.query(`
     SELECT v."id",v."name",
-      COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0)
-      - COALESCE((SELECT SUM(r."amountPaise") FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0) AS net
+      COALESCE((SELECT SUM(r."amountPaise") FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
+      - COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0) AS net,
+      CASE WHEN
+        COALESCE((SELECT SUM(r."amountPaise") FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
+        - COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0) < 0
+      THEN COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP-MIN(t."date")))/86400)::integer FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0)
+      WHEN
+        COALESCE((SELECT SUM(r."amountPaise") FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
+        - COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0) > 0
+      THEN COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP-MIN(r."date")))/86400)::integer FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
+      ELSE 0 END AS "pendingDays"
     FROM "Vendor" v
   `);
   const positions = vendorResult.rows.map((row) => {
     const net = BigInt(row.net);
-    return { id: row.id, name: row.name, netPaise: net.toString(), label: describeVendorBalance(net) };
+    const pendingDays = Number(row.pendingDays ?? 0);
+    return { id: row.id, name: row.name, netPaise: net.toString(), label: describeVendorBalance(net), pendingDays };
   });
   const custodyResult = await pool.query(`
     SELECT c."id",c."name",
@@ -173,6 +190,50 @@ app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_r
     FROM "CustodyAccount" c
   `);
   const custody = new Map(custodyResult.rows.map((row) => [row.name, BigInt(row.balance)]));
+  const transferMonths = (await pool.query(`
+    SELECT date_trunc('month',"date") AS month, SUM("amountPaise") AS amount
+    FROM "BankTransfer" WHERE "isReversal"=false AND "state"!='REVERSED'
+      AND "date" >= date_trunc('month',CURRENT_DATE) - INTERVAL '5 months'
+    GROUP BY 1
+  `)).rows;
+  const receiptMonths = (await pool.query(`
+    SELECT date_trunc('month',"date") AS month, SUM("amountPaise") AS amount
+    FROM "CashReceipt" WHERE "isReversal"=false AND "state"!='REVERSED'
+      AND "date" >= date_trunc('month',CURRENT_DATE) - INTERVAL '5 months'
+    GROUP BY 1
+  `)).rows;
+  const trendByMonth = new Map<string, { transfersPaise: bigint; receiptsPaise: bigint }>();
+  for (const row of transferMonths) {
+    const key = new Date(row.month).toISOString().slice(0, 7);
+    trendByMonth.set(key, { transfersPaise: BigInt(row.amount), receiptsPaise: 0n });
+  }
+  for (const row of receiptMonths) {
+    const key = new Date(row.month).toISOString().slice(0, 7);
+    const value = trendByMonth.get(key) ?? { transfersPaise: 0n, receiptsPaise: 0n };
+    value.receiptsPaise = BigInt(row.amount);
+    trendByMonth.set(key, value);
+  }
+  const trends = Array.from({ length: 6 }, (_, index) => {
+    const month = new Date();
+    month.setDate(1);
+    month.setMonth(month.getMonth() - (5 - index));
+    const key = month.toISOString().slice(0, 7);
+    const value = trendByMonth.get(key) ?? { transfersPaise: 0n, receiptsPaise: 0n };
+    return {
+      month: key,
+      transfersPaise: value.transfersPaise.toString(),
+      receiptsPaise: value.receiptsPaise.toString(),
+    };
+  });
+  const recentExchanges = (await pool.query(`
+    SELECT "id","date","vendorId","vendorName","type","amountPaise","state","reference" FROM (
+      SELECT t."id",t."date",v."id" AS "vendorId",v."name" AS "vendorName",'Transfer' AS "type",t."amountPaise",t."state"::text AS "state",t."utr" AS "reference"
+      FROM "BankTransfer" t JOIN "Vendor" v ON v."id"=t."vendorId" WHERE t."isReversal"=false
+      UNION ALL
+      SELECT r."id",r."date",v."id" AS "vendorId",v."name" AS "vendorName",'Receipt' AS "type",r."amountPaise",r."state"::text AS "state",r."receivedBy" AS "reference"
+      FROM "CashReceipt" r JOIN "Vendor" v ON v."id"=r."vendorId" WHERE r."isReversal"=false
+    ) entries ORDER BY "date" DESC LIMIT 8
+  `)).rows.map((row) => ({ ...row, amountPaise: BigInt(row.amountPaise).toString() }));
   const receiptTotal = BigInt((await pool.query(`SELECT COALESCE(SUM("amountPaise"),0) AS total FROM "CashReceipt" WHERE "state"!='REVERSED' AND "isReversal"=false`)).rows[0].total);
   const distributionTotal = BigInt((await pool.query(`SELECT COALESCE(SUM("amountPaise"),0) AS total FROM "CashDistribution"`)).rows[0].total);
   const vendorsOweUs = positions.reduce((sum, item) => sum + (BigInt(item.netPaise) < 0n ? BigInt(item.netPaise) * -1n : 0n), 0n);
@@ -181,19 +242,11 @@ app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_r
   const undistributed = BigInt((await pool.query(`SELECT COALESCE(COUNT(*),0) AS count FROM "CashReceipt" r WHERE r."state"!='FULLY_DISTRIBUTED' AND r."state"!='REVERSED' AND r."amountPaise" > COALESCE((SELECT SUM(d."amountPaise") FROM "CashDistribution" d WHERE d."receiptId"=r."id"),0)`)).rows[0].count);
   const openApprovals = BigInt((await pool.query(`SELECT COALESCE(COUNT(*),0) AS count FROM "Reversal" WHERE "state"='REQUESTED'`)).rows[0].count);
   const disputed = BigInt((await pool.query(`SELECT COALESCE(COUNT(*),0) AS count FROM "Vendor" WHERE "status"='DISPUTED'`)).rows[0].count);
+  const missingProofs = BigInt((await pool.query(`SELECT COUNT(*) AS count FROM "BankTransfer" WHERE "isReversal"=false AND "state"!='REVERSED' AND "amountPaise">1000000 AND "proofUrl" IS NULL`)).rows[0].count);
+  const backdatedEntries = BigInt((await pool.query(`SELECT (SELECT COUNT(*) FROM "BankTransfer" WHERE "date"::date < CURRENT_DATE AND "isReversal"=false) + (SELECT COUNT(*) FROM "CashReceipt" WHERE "date"::date < CURRENT_DATE AND "isReversal"=false) AS count`)).rows[0].count);
+  const dayNotClosed = BigInt((await pool.query(`SELECT CASE WHEN EXISTS(SELECT 1 FROM "DayClose" WHERE "date"::date=CURRENT_DATE AND "status"='APPROVED') THEN 0 ELSE 1 END AS count`)).rows[0].count);
   const activity = (await pool.query(`SELECT "id","action","entity","entityId","timestamp" FROM "AuditLog" ORDER BY "timestamp" DESC LIMIT 8`)).rows;
-  const oldestPending = await pool.query(`
-    SELECT COALESCE(MAX(EXTRACT(DAY FROM CURRENT_TIMESTAMP - t."date")),0)::integer AS days
-    FROM "BankTransfer" t
-    WHERE t."state"!='REVERSED' AND t."isReversal"=false
-      AND EXISTS (
-        SELECT 1 FROM "Vendor" v
-        WHERE v."id"=t."vendorId"
-          AND COALESCE((SELECT SUM(x."amountPaise") FROM "BankTransfer" x WHERE x."vendorId"=v."id" AND x."state"!='REVERSED' AND x."isReversal"=false),0)
-            - COALESCE((SELECT SUM(c."amountPaise") FROM "CashReceipt" c WHERE c."vendorId"=v."id" AND c."state"!='REVERSED' AND c."isReversal"=false),0) != 0
-      )
-  `);
-  const oldestPendingDays = Number(oldestPending.rows[0]?.days ?? 0);
+  const oldestPendingDays = positions.reduce((oldest, vendor) => Math.max(oldest, vendor.pendingDays), 0);
   res.json({
     asOf: new Date().toISOString(),
     vendorsOweUsPaise: vendorsOweUs.toString(),
@@ -203,23 +256,36 @@ app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_r
     unallocatedPaise: (receiptTotal - distributionTotal).toString(),
     exchangesThisMonth: count.toString(),
     vendorPositions: positions,
-    needsAttention: { undistributedReceipts: undistributed.toString(), openApprovals: openApprovals.toString(), disputedVendors: disputed.toString() },
+    needsAttention: { undistributedReceipts: undistributed.toString(), openApprovals: openApprovals.toString(), disputedVendors: disputed.toString(), missingProofs: missingProofs.toString(), backdatedEntries: backdatedEntries.toString(), dayNotClosed: dayNotClosed.toString() },
     oldestPendingBalanceDays: oldestPendingDays,
     recentActivity: activity,
+    trends,
+    cashDestinations: custodyResult.rows.map((row) => ({ name: row.name, balancePaise: BigInt(row.balance).toString() })),
+    recentExchanges,
   });
 });
 
 app.get("/vendors", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
   const search = String(req.query.search ?? "").trim();
   const result = await pool.query(`
-    SELECT v."id",v."name",v."phone",v."status",v."accountNoLast4",
-      COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0)
-      - COALESCE((SELECT SUM(r."amountPaise") FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0) AS net
+    SELECT v."id",v."name",v."phone",v."status",v."accountNoLast4",balance.net,
+      CASE WHEN balance.net < 0 THEN COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP-MIN(t."date")))/86400)::integer FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0)
+        WHEN balance.net > 0 THEN COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP-MIN(r."date")))/86400)::integer FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
+        ELSE 0 END AS "pendingDays"
     FROM "Vendor" v
+    CROSS JOIN LATERAL (
+      SELECT COALESCE((SELECT SUM(r."amountPaise") FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
+        - COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0) AS net
+    ) balance
     WHERE $1='' OR v."name" ILIKE '%'||$1||'%' OR v."phone" ILIKE '%'||$1||'%'
     ORDER BY v."name"
   `, [search]);
-  res.json({ items: result.rows.map((row) => ({ ...row, netPaise: BigInt(row.net).toString(), statusText: describeVendorBalance(BigInt(row.net)) })) });
+  res.json({ items: result.rows.map((row) => ({ ...row, pendingDays: Number(row.pendingDays ?? 0), netPaise: BigInt(row.net).toString(), statusText: describeVendorBalance(BigInt(row.net)) })) });
+});
+
+app.get("/bank-accounts", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_req, res) => {
+  const result = await pool.query(`SELECT "id","name","bankName",RIGHT("accountNo",4) AS "accountNoLast4" FROM "BankAccount" WHERE "active"=true ORDER BY "name"`);
+  res.json({ items: result.rows });
 });
 
 app.post("/vendors", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
