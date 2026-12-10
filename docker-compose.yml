@@ -1,0 +1,40 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: swift_ledger
+      POSTGRES_USER: swift
+      POSTGRES_PASSWORD: swift
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U swift -d swift_ledger"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: ./apps/api
+    environment:
+      DATABASE_URL: postgresql://swift:swift@db:5432/swift_ledger?schema=public
+      JWT_ACCESS_SECRET: local-development-access-secret-change-me
+      JWT_REFRESH_SECRET: local-development-refresh-secret-change-me
+      COOKIE_DOMAIN: localhost
+      NODE_ENV: development
+    ports:
+      - "3001:3001"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    build: ./apps/web
+    ports:
+      - "5173:80"
+    depends_on:
+      - api
+
+volumes:
+  postgres_data:

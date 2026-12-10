@@ -1,0 +1,201 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  OWNER
+  CEO
+  ACCOUNTS
+}
+
+enum VendorStatus {
+  ACTIVE
+  DISPUTED
+  BLOCKED
+  ARCHIVED
+}
+
+enum EntryState {
+  DRAFT
+  POSTED
+  PARTLY_DISTRIBUTED
+  FULLY_DISTRIBUTED
+  REVERSED
+  REQUESTED
+  APPROVED
+  REJECTED
+  COUNTED
+  CLOSED
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  name         String
+  role         Role
+  totpSecret   String?
+  totpEnabled  Boolean  @default(false)
+  active       Boolean  @default(true)
+  refreshToken String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  auditLogs    AuditLog[]
+  transfers    BankTransfer[]
+  receipts     CashReceipt[]
+  reversals    Reversal[]
+}
+
+model Vendor {
+  id                 String       @id @default(cuid())
+  name               String
+  phone              String       @unique
+  bankHolder         String
+  bankName           String
+  accountNoEncrypted String
+  accountNoLast4     String
+  ifsc               String
+  gstinPan           String?
+  status             VendorStatus @default(ACTIVE)
+  notes              String?
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+  transfers          BankTransfer[]
+  receipts           CashReceipt[]
+}
+
+model BankAccount {
+  id        String   @id @default(cuid())
+  name      String
+  bankName  String
+  accountNo String
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  transfers BankTransfer[]
+
+  @@unique([bankName, accountNo])
+}
+
+model BankTransfer {
+  id             String   @id @default(cuid())
+  vendorId       String
+  bankAccountId  String
+  userId         String
+  date           DateTime
+  amountPaise    BigInt
+  utr            String
+  purpose        String
+  invoiceNo      String?
+  remarks        String?
+  proofUrl       String?
+  state          EntryState @default(POSTED)
+  reversalId     String?
+  reversal       Reversal? @relation("OriginalTransfer", fields: [reversalId], references: [id])
+  idempotencyKey String @unique
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  vendor         Vendor @relation(fields: [vendorId], references: [id])
+  bankAccount    BankAccount @relation(fields: [bankAccountId], references: [id])
+  user           User @relation(fields: [userId], references: [id])
+
+  @@unique([bankAccountId, utr])
+  @@index([vendorId, date])
+}
+
+model CashReceipt {
+  id             String   @id @default(cuid())
+  vendorId       String
+  userId         String
+  date           DateTime
+  amountPaise    BigInt
+  receivedBy     String
+  purpose        String
+  proofUrl       String?
+  remarks        String?
+  state          EntryState @default(PARTLY_DISTRIBUTED)
+  reversalId     String?
+  reversal       Reversal? @relation("OriginalReceipt", fields: [reversalId], references: [id])
+  idempotencyKey String @unique
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  vendor         Vendor @relation(fields: [vendorId], references: [id])
+  user           User @relation(fields: [userId], references: [id])
+  distributions  CashDistribution[]
+
+  @@index([vendorId, date])
+}
+
+model CustodyAccount {
+  id            String   @id @default(cuid())
+  name          String   @unique
+  owner         String
+  kind          String
+  active        Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  entries       CustodyEntry[]
+  distributions CashDistribution[]
+}
+
+model CashDistribution {
+  id             String   @id @default(cuid())
+  receiptId      String
+  custodyId      String
+  amountPaise    BigInt
+  date           DateTime
+  handedTo       String
+  acknowledgement String?
+  acknowledged   Boolean  @default(false)
+  state          EntryState @default(REQUESTED)
+  idempotencyKey String @unique
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  receipt        CashReceipt @relation(fields: [receiptId], references: [id])
+  custody        CustodyAccount @relation(fields: [custodyId], references: [id])
+  @@index([receiptId])
+}
+
+model CustodyEntry {
+  id           String   @id @default(cuid())
+  custodyId    String
+  direction    String
+  amountPaise  BigInt
+  reason       String
+  linkedRecord String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  custody      CustodyAccount @relation(fields: [custodyId], references: [id])
+}
+
+model Reversal {
+  id          String   @id @default(cuid())
+  requesterId String
+  reason      String
+  state       EntryState @default(REQUESTED)
+  entityType  String
+  entityId    String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  requester   User @relation(fields: [requesterId], references: [id])
+  transfers   BankTransfer[] @relation("OriginalTransfer")
+  receipts    CashReceipt[] @relation("OriginalReceipt")
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  userId     String?
+  action     String
+  entity     String
+  entityId   String?
+  beforeJson String?
+  afterJson  String?
+  ip         String?
+  timestamp  DateTime @default(now())
+  user       User? @relation(fields: [userId], references: [id])
+  @@index([timestamp])
+}

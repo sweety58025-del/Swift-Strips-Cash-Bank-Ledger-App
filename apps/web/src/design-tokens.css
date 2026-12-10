@@ -1,0 +1,20 @@
+:root {
+  --font-display: "Clash Grotesk", "Plus Jakarta Sans", sans-serif;
+  --font-body: "Plus Jakarta Sans", system-ui, sans-serif;
+  --brand-90: #011845;
+  --brand-80: #003092;
+  --brand-60: #0055ff;
+  --brand-20: #e6f0ff;
+  --neutral-100: #070d18;
+  --neutral-60: #616161;
+  --neutral-30: #e4e4e4;
+  --success: #006624;
+  --warning: #f97316;
+  --danger: #b42318;
+  --radius-card: 20px;
+  --radius-button: 10px;
+  --shadow-card: 0 12px 28px rgba(1, 24, 69, 0.07);
+  --space-section-desktop: 64px;
+  --space-section-mobile: 32px;
+  --content-max: 1200px;
+}
