@@ -72,3 +72,12 @@ Render will prompt for `SEED_OWNER_PASSWORD`. Set a unique password of at least 
 The Blueprint uses paid plans for the API and PostgreSQL; the private API accepts traffic only from Render's private network, and the free PostgreSQL plan expires. The frontend is on the free web plan and may sleep when idle; upgrade it for always-on use. Keep the generated `VENDOR_ACCOUNT_ENCRYPTION_KEY` and `VENDOR_ACCOUNT_HASH_SALT` unchanged across deploys and backups. Losing either can make stored bank-account data unusable. Do not run the demo seed against production.
 
 After deployment, open the frontend URL shown in Render and verify `/api/health` returns `{"status":"ok",...}`. The UI proxies `/api` over Render's private network, so the browser uses one origin for the app and its secure session cookie; the API itself has no public URL.
+
+### Manual Render Web Services
+
+For a manual deployment with separate public Web Services, create two services connected to this repository:
+
+1. **API service:** use the Node runtime, Root Directory `apps/api`, Build Command `npm install --include=dev && npm run build`, and Start Command `npm run db:migrate && npm start`. In the service's Environment settings, set `DATABASE_URL` to the Supabase Session Pooler URI (port 5432, with `sslmode=require&schema=public`) and configure the required JWT, vendor-account, Owner bootstrap, and `WEB_ORIGIN` variables.
+2. **Frontend service:** create a separate **Web Service** using the Docker runtime, Root Directory `apps/web`, and Dockerfile Path `Dockerfile`. Leave Build and Start Commands empty so Render uses the checked-in Dockerfile. In Environment settings, set `API_UPSTREAM` to the API service's public HTTPS origin, for example `https://swift-strips-cash-bank-ledger-app.onrender.com`.
+
+After Render assigns the frontend its own `onrender.com` URL, set the API service's `WEB_ORIGIN` to that exact HTTPS origin and redeploy both services. Open the frontend URL (not the API URL); verify its `/` page loads and `/api/health` returns `{"status":"ok",...}`. The frontend proxy accepts an HTTP or HTTPS `API_UPSTREAM`, while the browser continues to call the same-origin `/api` path. Configure these values in Render's service settings, not in the API's local `.env`. Never commit `.env` files or share database URLs and secret values.
