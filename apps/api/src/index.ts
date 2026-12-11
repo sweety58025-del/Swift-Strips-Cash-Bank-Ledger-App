@@ -9,6 +9,7 @@ import { generateSecret, generateURI, verify } from "otplib";
 import pg from "pg";
 import { z } from "zod";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { resolve } from "node:path";
 import QRCode from "qrcode";
 import { describeVendorBalance, distributionRemainder } from "./ledger";
 
@@ -16,11 +17,22 @@ const app = express();
 const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL ?? "postgresql://swift:swift@localhost:5432/swift_ledger",
 });
+const webDistDir = process.env.WEB_DIST_DIR
+  ?? (process.env.NODE_ENV === "production" ? resolve(__dirname, "../../web/dist") : undefined);
 const dummyPasswordHash = bcrypt.hashSync(randomBytes(32).toString("hex"), 12);
 app.use(helmet());
 app.use(cors({ origin: process.env.WEB_ORIGIN ?? "http://localhost:5173", credentials: true }));
 app.use(express.json({ limit: "2mb" }));
 app.use(cookieParser());
+app.use((req, res, next) => {
+  if (!webDistDir) return next();
+  if (req.url === "/api" || req.url.startsWith("/api/") || req.url.startsWith("/api?")) {
+    res.locals.apiRequest = true;
+    req.url = req.url.slice(4) || "/";
+    if (req.url.startsWith("?")) req.url = `/${req.url}`;
+  }
+  next();
+});
 app.use("/auth", (_req, res, next) => {
   res.setHeader("Cache-Control", "no-store, max-age=0");
   res.setHeader("Pragma", "no-cache");
@@ -642,6 +654,14 @@ app.get("/custody", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_req, res) =
   `);
   res.json({ items: result.rows.map((row) => ({ ...row, balancePaise: BigInt(row.balance).toString() })) });
 });
+
+if (webDistDir) {
+  app.use(express.static(webDistDir, { index: false }));
+  app.get(/.*/, (req, res, next) => {
+    if (res.locals.apiRequest) return res.status(404).json({ error: "Not found" });
+    res.sendFile("index.html", { root: webDistDir }, next);
+  });
+}
 
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   console.error(err);

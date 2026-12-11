@@ -73,11 +73,16 @@ The Blueprint uses paid plans for the API and PostgreSQL; the private API accept
 
 After deployment, open the frontend URL shown in Render and verify `/api/health` returns `{"status":"ok",...}`. The UI proxies `/api` over Render's private network, so the browser uses one origin for the app and its secure session cookie; the API itself has no public URL.
 
-### Manual Render Web Services
+### Single-Service Render Deployment
 
-For a manual deployment with separate public Web Services, create two services connected to this repository:
+For one Render Node Web Service hosting both the UI and API, set Root Directory to `.` (the repository root), Build Command to `npm install --include=dev && npm run build`, and Start Command to `npm run db:migrate && npm run start -w apps/api`. The API serves the built React app and `/api` from the same origin. Render's `PORT` is used automatically, and the database remains external.
 
-1. **API service:** use the Node runtime, Root Directory `apps/api`, Build Command `npm install --include=dev && npm run build`, and Start Command `npm run db:migrate && npm start`. In the service's Environment settings, set `DATABASE_URL` to the Supabase Session Pooler URI (port 5432, with `sslmode=require&schema=public`) and configure the required JWT, vendor-account, Owner bootstrap, and `WEB_ORIGIN` variables.
-2. **Frontend service:** create a separate **Web Service** using the Docker runtime, Root Directory `apps/web`, and Dockerfile Path `Dockerfile`. Leave Build and Start Commands empty so Render uses the checked-in Dockerfile. In Environment settings, set `API_UPSTREAM` to the API service's public HTTPS origin, for example `https://swift-strips-cash-bank-ledger-app.onrender.com`.
+Set these variables in the Render service's Environment settings:
 
-After Render assigns the frontend its own `onrender.com` URL, set the API service's `WEB_ORIGIN` to that exact HTTPS origin and redeploy both services. Open the frontend URL (not the API URL); verify its `/` page loads and `/api/health` returns `{"status":"ok",...}`. The frontend proxy accepts an HTTP or HTTPS `API_UPSTREAM`, while the browser continues to call the same-origin `/api` path. Configure these values in Render's service settings, not in the API's local `.env`. Never commit `.env` files or share database URLs and secret values.
+- `DATABASE_URL`: Supabase Session Pooler URI on port 5432, with `sslmode=require&schema=public`.
+- `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, `VENDOR_ACCOUNT_ENCRYPTION_KEY`, and `VENDOR_ACCOUNT_HASH_SALT`: generate unique secrets and retain them securely across deploys.
+- `NODE_ENV=production`.
+- `WEB_ORIGIN`: the exact HTTPS URL Render assigns to this Web Service.
+- `SEED_OWNER_EMAIL`, `SEED_OWNER_NAME`, and `SEED_OWNER_PASSWORD`: set a unique initial Owner password of at least 16 characters.
+
+Do not set `API_UPSTREAM`; the API is served by this same service. After the first successful deployment, open the Render Shell and run `npm run db:seed:owner -w apps/api` once to create the initial Owner. Then remove `SEED_OWNER_PASSWORD` from Render's environment. The Owner must enroll an authenticator app on first sign-in. Verify that `/` serves the UI and `/api/health` returns `{"status":"ok",...}`. Never commit `.env` files or share database URLs and secret values.
