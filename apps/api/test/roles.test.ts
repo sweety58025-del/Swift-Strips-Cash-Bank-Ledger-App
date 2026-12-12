@@ -64,6 +64,10 @@ describe("server role permissions", () => {
     expect(owner.status).toBe(200);
     const accounts = await request(app).get("/vendors").set("x-test-role", "ACCOUNTS");
     expect(accounts.status).toBe(200);
+    const ceoUserList = await request(app).get("/admin/users").set("x-test-role", "CEO");
+    const accountsUserCreate = await request(app).post("/admin/users").set("x-test-role", "ACCOUNTS").send({});
+    expect(ceoUserList.status).toBe(403);
+    expect(accountsUserCreate.status).toBe(403);
   });
 
   it("rejects x-test-role outside the test environment", async () => {

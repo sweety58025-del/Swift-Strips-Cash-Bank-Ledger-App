@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import {
   ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Bell, CalendarDays,
-  ChevronDown, CircleDollarSign, ClipboardCheck, Command, FileClock, FileText, Home,
+  ChevronDown, CircleDollarSign, ClipboardCheck, Command, Copy, FileClock, FileText, Home,
   LayoutDashboard, LogOut, Menu, Moon, MoreHorizontal, Plus, Search, Settings,
   ShieldCheck, Sun, Users, Wallet, X,
 } from "lucide-react";
@@ -29,6 +29,8 @@ type Summary = {
 };
 
 type Vendor = { id: string; name: string; phone: string | null; status: string; accountNoLast4: string; netPaise: string; statusText: string; pendingDays?: number };
+type ManagedUser = { id: string; email: string; name: string; role: "OWNER" | "CEO" | "ACCOUNTS"; active: boolean; totpEnabled: boolean; createdAt: string };
+type UserRole = ManagedUser["role"];
 type DateFilter = { from: string; to: string; label: string };
 
 const indian = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 });
@@ -110,6 +112,11 @@ function relativeTime(timestamp: string) {
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours}h ago`;
   return `${Math.floor(hours / 24)}d ago`;
+}
+
+function createInitialPassword() {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function Dashboard({ dateFilter, onDateFilterChange }: { dateFilter: DateFilter; onDateFilterChange: (value: DateFilter) => void }) {
@@ -559,6 +566,130 @@ function PendingFeaturePage({ title, eyebrow, detail }: { title: string; eyebrow
   return <main className="workspace-main"><header className="page-heading"><div><p className="eyebrow">{eyebrow}</p><h1>{title}</h1><p>{detail}</p></div></header><section className="panel feature-pending"><span className="feature-pending-icon"><FileClock size={20} /></span><h2>This view is not connected yet</h2><p>No sample or placeholder records are shown. The API endpoint for this view still needs to be implemented.</p><a className="secondary-button" href="#dashboard">Return to dashboard</a></section></main>;
 }
 
+function UserManagement({ currentUserId }: { currentUserId: string }) {
+  const [users, setUsers] = useState<ManagedUser[]>([]);
+  const [form, setForm] = useState<{ name: string; email: string; role: UserRole }>({ name: "", email: "", role: "ACCOUNTS" });
+  const [credentials, setCredentials] = useState<{ email: string; password: string }>();
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const [copied, setCopied] = useState(false);
+
+  async function loadUsers() {
+    try {
+      setLoading(true);
+      setError("");
+      setUsers((await api("/api/admin/users")).items);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to load users");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => { void loadUsers(); }, []);
+
+  async function createUser(event: FormEvent) {
+    event.preventDefault();
+    setSaving(true);
+    setError("");
+    setMessage("");
+    setCredentials(undefined);
+    setCopied(false);
+    const password = createInitialPassword();
+    try {
+      await api("/api/admin/users", {
+        method: "POST",
+        body: JSON.stringify({ ...form, email: form.email.trim().toLowerCase(), password }),
+      });
+      setCredentials({ email: form.email.trim().toLowerCase(), password });
+      setMessage("Account created. Share its initial password securely.");
+      setForm({ name: "", email: "", role: "ACCOUNTS" });
+      await loadUsers();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to create user");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function toggleActive(user: ManagedUser) {
+    const active = !user.active;
+    if (!active && !window.confirm(`Deactivate ${user.name}? They will lose access immediately.`)) return;
+    setError("");
+    setMessage("");
+    try {
+      await api(`/api/admin/users/${encodeURIComponent(user.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ active }),
+      });
+      setMessage(`${user.name} ${active ? "activated" : "deactivated"}.`);
+      await loadUsers();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to update user");
+    }
+  }
+
+  async function copyInitialPassword() {
+    if (!credentials) return;
+    try {
+      await navigator.clipboard.writeText(credentials.password);
+      setCopied(true);
+      setError("");
+    } catch {
+      setError("Clipboard access is unavailable. Select and copy the initial password manually.");
+    }
+  }
+
+  return (
+    <main className="workspace-main user-admin-page">
+      <header className="page-heading"><div><p className="eyebrow">Admin</p><h1>Users</h1><p>Create finance-team accounts and manage access.</p></div></header>
+      {error && <div className="inline-error" role="alert">{error}</div>}
+      {message && <div className="inline-success" role="status">{message}</div>}
+      <div className="user-admin-grid">
+        <section className="panel user-admin-form-panel">
+          <div className="panel-heading"><div><p className="eyebrow">Invite a teammate</p><h2>Create account</h2></div></div>
+          <form className="user-admin-form" onSubmit={createUser}>
+            <label>Full name<input autoComplete="name" required minLength={2} value={form.name} onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))} /></label>
+            <label>Email address<input type="email" autoComplete="email" required value={form.email} onChange={(event) => setForm((current) => ({ ...current, email: event.target.value }))} /></label>
+            <label>Access role<select value={form.role} onChange={(event) => {
+              const role = event.target.value;
+              if (role === "OWNER" || role === "CEO" || role === "ACCOUNTS") setForm((current) => ({ ...current, role }));
+            }}>
+              <option value="ACCOUNTS">Accounts</option>
+              <option value="CEO">CEO</option>
+              <option value="OWNER">Owner</option>
+            </select></label>
+            <p className="user-onboarding-note">A strong initial password is generated for you. New users must enroll an authenticator before they can access the ledger.</p>
+            <button className="primary-button" type="submit" disabled={saving}>{saving ? "Creating account…" : "Create user"}</button>
+          </form>
+          {credentials && <section className="initial-password-panel">
+            <strong>Initial sign-in details</strong>
+            <span>{credentials.email}</span>
+            <label>Initial password<input readOnly autoComplete="off" value={credentials.password} /></label>
+            <button className="secondary-button" type="button" onClick={() => void copyInitialPassword()}><Copy size={15} />{copied ? "Copied" : "Copy password"}</button>
+            <small>Share this password privately. It is shown only until you leave this page.</small>
+          </section>}
+        </section>
+
+        <section className="panel user-list-panel">
+          <div className="user-list-heading"><div><p className="eyebrow">Team access</p><h2>Accounts</h2></div><button className="secondary-button" type="button" onClick={() => void loadUsers()} disabled={loading}>Refresh</button></div>
+          {loading ? <div className="list-skeleton"><div /><div /><div /></div> : !users.length ? <EmptyState title="No user accounts found" detail="Create the first finance-team account to get started." /> : (
+            <div className="user-table-wrap"><table className="data-table user-data-table"><thead><tr><th>User</th><th>Role</th><th>Multi-factor</th><th>Status</th><th>Action</th></tr></thead><tbody>{users.map((account) => <tr key={account.id}>
+              <td><strong>{account.name}</strong><small>{account.email}</small></td>
+              <td>{account.role === "ACCOUNTS" ? "Accounts" : account.role === "CEO" ? "CEO" : "Owner"}</td>
+              <td><span className={`status-chip ${account.totpEnabled ? "active" : "blocked"}`}>{account.totpEnabled ? "Enabled" : "Setup required"}</span></td>
+              <td><span className={`status-chip ${account.active ? "active" : "archived"}`}>{account.active ? "Active" : "Inactive"}</span></td>
+              <td>{!currentUserId || account.id === currentUserId ? <span className="current-user-label">{currentUserId ? "Current account" : "Verifying account…"}</span> : <button className="secondary-button user-toggle-button" type="button" onClick={() => void toggleActive(account)}>{account.active ? "Deactivate" : "Activate"}</button>}</td>
+            </tr>)}</tbody></table></div>
+          )}
+        </section>
+      </div>
+    </main>
+  );
+}
+
 function CommandPalette({ onClose }: { onClose: () => void }) {
   const [query, setQuery] = useState("");
   const [vendors, setVendors] = useState<Vendor[]>([]);
@@ -581,13 +712,14 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   const [route, setRoute] = useState(location.hash.slice(1) || "dashboard");
   const [dateFilter, setDateFilter] = useState(() => getDateFilter("This month"));
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem("swift-ledger-sidebar-collapsed") === "true");
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     const saved = localStorage.getItem("swift-ledger-theme");
     return saved === "light" || saved === "dark" ? saved : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   });
-  const [user, setUser] = useState<{ name: string; email: string; role: "OWNER" | "CEO" | "ACCOUNTS" }>();
+  const [user, setUser] = useState<{ id: string; name: string; email: string; role: "OWNER" | "CEO" | "ACCOUNTS" }>();
   const [userError, setUserError] = useState("");
   const [approvalCount, setApprovalCount] = useState(0);
 
@@ -603,7 +735,10 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   }, [onSignOut]);
 
   useEffect(() => {
-    const onHash = () => setRoute(location.hash.slice(1) || "dashboard");
+    const onHash = () => {
+      setRoute(location.hash.slice(1) || "dashboard");
+      setMobileNavOpen(false);
+    };
     window.addEventListener("hashchange", onHash);
     void loadUser();
     return () => window.removeEventListener("hashchange", onHash);
@@ -617,7 +752,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); setSearchOpen(true); }
-      if (event.key === "Escape") setSearchOpen(false);
+      if (event.key === "Escape") { setSearchOpen(false); setMobileNavOpen(false); }
       if (event.key.toLowerCase() === "n" && !["INPUT", "TEXTAREA"].includes((event.target as HTMLElement).tagName)) location.hash = "exchange";
     };
     window.addEventListener("keydown", onKey);
@@ -676,19 +811,20 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   else if (route === "day-close") content = <PendingFeaturePage title="Day close" eyebrow="Control" detail="Reconcile physical cash counts and close the day." />;
   else if (route === "reports") content = <PendingFeaturePage title="Reports" eyebrow="Control" detail="Generate vendor statements and reconciliation reports." />;
   else if (route === "audit") content = <PendingFeaturePage title="Audit log" eyebrow="Control" detail="Review append-only actions recorded in the ledger." />;
-  else if (route === "users") content = <PendingFeaturePage title="Users" eyebrow="Admin" detail="Manage finance-team accounts and roles." />;
+  else if (route === "users") content = <UserManagement currentUserId={user?.id ?? ""} />;
   else if (route === "settings") content = <PendingFeaturePage title="Settings" eyebrow="Admin" detail="Configure ledger rules, alerts and thresholds." />;
   else content = <Dashboard dateFilter={dateFilter} onDateFilterChange={setDateFilter} />;
 
   return (
-    <div className={`app-layout ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
+    <div className={`app-layout ${sidebarCollapsed ? "sidebar-collapsed" : ""} ${mobileNavOpen ? "mobile-nav-open" : ""}`}>
+      {mobileNavOpen && <button className="mobile-nav-backdrop" type="button" aria-label="Close navigation" onClick={() => setMobileNavOpen(false)} />}
       <aside className="app-sidebar">
         <a className="workspace-brand" href="#dashboard"><img className="workspace-brand-logo" src="/swift_logo.png" alt="" /><span className="workspace-brand-copy"><strong>Swift Strips India</strong><small>Private Limited · Cash ledger</small></span></a>
         <div className="workspace-switch"><img className="workspace-switch-logo" src="/swift_logo.png" alt="" /><div><strong>Swift Strips India</strong><small>Private Limited · Finance</small></div><ChevronDown size={15} /></div>
         <nav className="sidebar-nav" aria-label="Workspace navigation">
           {navGroups.map((group) => <section className="nav-group" key={group.title}><span className="nav-group-label">{group.title}</span>{group.items.map((item) => {
             const active = route === item.id || (vendorMatch && item.id === "vendors");
-            return <a className={`sidebar-link ${active ? "active" : ""}`} href={`#${item.id}`} key={item.id} title={sidebarCollapsed ? item.label : undefined}>{item.icon}<span>{item.label}</span>{item.id === "approvals" && approvalCount > 0 && <b className="nav-count">{approvalCount}</b>}</a>;
+            return <a className={`sidebar-link ${active ? "active" : ""}`} href={`#${item.id}`} key={item.id} title={sidebarCollapsed ? item.label : undefined} aria-current={active ? "page" : undefined} onClick={() => setMobileNavOpen(false)}>{item.icon}<span>{item.label}</span>{item.id === "approvals" && approvalCount > 0 && <b className="nav-count">{approvalCount}</b>}</a>;
           })}</section>)}
         </nav>
         <div className="sidebar-bottom">
@@ -700,7 +836,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
 
       <div className="app-main-column">
         <header className="workspace-topbar">
-          <div className="topbar-title"><button className="mobile-menu-button" onClick={() => setSidebarCollapsed((current) => !current)} aria-label="Toggle navigation"><Menu size={18} /></button><div><span>{currentPage.eyebrow}</span><strong>{currentPage.title}</strong></div></div>
+          <div className="topbar-title"><button className="mobile-menu-button" onClick={() => setMobileNavOpen((current) => !current)} aria-label={mobileNavOpen ? "Close navigation" : "Open navigation"} aria-expanded={mobileNavOpen}><Menu size={18} /></button><div><span>{currentPage.eyebrow}</span><strong>{currentPage.title}</strong></div></div>
           <button className="global-search" onClick={() => setSearchOpen(true)}><Search size={16} /><span>Search vendors, UTR, amount…</span><kbd><Command size={11} /> K</kbd></button>
           <div className="topbar-actions"><DateRangeControl value={dateFilter} onChange={setDateFilter} /><a className="notification-button" href="#approvals" aria-label="Notifications"><Bell size={18} />{approvalCount > 0 && <i />}</a><a className="primary-button topbar-new" href="#exchange"><Plus size={16} /> New exchange</a></div>
         </header>

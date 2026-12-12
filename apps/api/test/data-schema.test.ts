@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
+import bcrypt from "bcryptjs";
 import { app, pool } from "../src/index";
 
 const previousEncryptionKey = process.env.VENDOR_ACCOUNT_ENCRYPTION_KEY;
@@ -50,6 +51,61 @@ function mockDatabase() {
 }
 
 describe("writes against the migrated vendor schema", () => {
+  it("lists user-management fields without returning secrets", async () => {
+    const listQuery = vi.spyOn(pool, "query").mockResolvedValue({
+      rows: [{ id: "user-1", email: "owner@example.test", name: "Owner", role: "OWNER", active: true, totpEnabled: true, createdAt: new Date("2026-01-01T00:00:00.000Z") }],
+      rowCount: 1,
+    } as never);
+
+    const response = await request(app).get("/admin/users").set("x-test-role", "OWNER");
+
+    expect(response.status).toBe(200);
+    expect(response.headers["cache-control"]).toContain("no-store");
+    expect(response.body.items[0]).toMatchObject({ email: "owner@example.test", role: "OWNER", active: true, totpEnabled: true });
+    expect(String(listQuery.mock.calls[0][0])).not.toContain("passwordHash");
+    expect(String(listQuery.mock.calls[0][0])).not.toContain("totpSecret");
+  });
+
+  it("creates a user with a hashed password and transactional audit", async () => {
+    mockDatabase();
+
+    const response = await request(app).post("/admin/users").set("x-test-role", "OWNER").send({
+      email: "NEW.USER@example.test",
+      name: "New User",
+      role: "ACCOUNTS",
+      password: "a-secure-generated-password",
+    });
+
+    expect(response.status).toBe(201);
+    expect(response.body.totpRequired).toBe(true);
+    const userInsert = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "User"'));
+    expect(userInsert?.[1][1]).toBe("new.user@example.test");
+    expect(await bcrypt.compare("a-secure-generated-password", userInsert?.[1][2])).toBe(true);
+    const auditInsert = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "AuditLog"'));
+    expect(auditInsert?.[1][2]).not.toContain("password");
+    expect(clientQuery.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true);
+  });
+
+  it("refuses to remove the last active Owner", async () => {
+    clientQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes(`WHERE "role"='OWNER' AND "active"=true`)) {
+        return { rows: [{ id: "owner-1" }], rowCount: 1 };
+      }
+      if (sql.includes('SELECT "role","active" FROM "User"')) {
+        return { rows: [{ role: "OWNER", active: true }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    vi.spyOn(pool, "connect").mockResolvedValue({ query: clientQuery, release: vi.fn() } as never);
+
+    const response = await request(app).patch("/admin/users/owner-1").set("x-test-role", "OWNER").send({ active: false });
+
+    expect(response.status).toBe(409);
+    expect(response.body.error).toContain("At least one active Owner");
+    expect(clientQuery.mock.calls.some(([sql]) => String(sql).includes('UPDATE "User"'))).toBe(false);
+    expect(clientQuery.mock.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true);
+  });
+
   it("creates a vendor and an encrypted primary bank account", async () => {
     process.env.VENDOR_ACCOUNT_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
     process.env.VENDOR_ACCOUNT_HASH_SALT = "test-hash-salt-long-enough";

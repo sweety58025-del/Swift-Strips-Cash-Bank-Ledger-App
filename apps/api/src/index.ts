@@ -325,31 +325,105 @@ app.post("/auth/password-reset-request", async (req, res) => {
   res.status(202).json({ accepted: true });
 });
 
+app.get("/admin/users", requireRole("OWNER"), async (_req, res) => {
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  const result = await pool.query(`
+    SELECT "id","email","name","role","active","totpEnabled","createdAt"
+    FROM "User" ORDER BY "createdAt","name"
+  `);
+  res.json({ items: result.rows });
+});
+
 app.post("/admin/users", requireRole("OWNER"), async (req, res) => {
-  const parsed = z.object({ email: z.string().email(), name: z.string().min(2), role: z.enum(["OWNER", "CEO", "ACCOUNTS"]), password: z.string().min(12) }).safeParse(req.body);
+  const parsed = z.object({
+    email: z.string().trim().email(),
+    name: z.string().trim().min(2),
+    role: z.enum(["OWNER", "CEO", "ACCOUNTS"]),
+    password: z.string().min(12).max(128),
+  }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const passwordHash = await bcrypt.hash(parsed.data.password, 12);
   const id = `user-${randomUUID()}`;
+  const client = await pool.connect();
   try {
-    await pool.query(`INSERT INTO "User" ("id","email","passwordHash","name","role","totpEnabled","active","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,false,true,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
-      [id, parsed.data.email.toLowerCase(), passwordHash, parsed.data.name, parsed.data.role]);
-    await audit(req.user?.id, "CREATE_USER", "User", id, null, { email: parsed.data.email, role: parsed.data.role, name: parsed.data.name });
+    await client.query("BEGIN");
+    await client.query(`
+      INSERT INTO "User" ("id","email","passwordHash","name","role","totpEnabled","active","createdAt","updatedAt")
+      VALUES ($1,$2,$3,$4,$5,false,true,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+    `, [id, parsed.data.email.toLowerCase(), passwordHash, parsed.data.name, parsed.data.role]);
+    await client.query(`
+      INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","afterJson","ip","timestamp")
+      VALUES (gen_random_uuid()::text,$1,'CREATE_USER','User',$2,$3,$4,CURRENT_TIMESTAMP)
+    `, [
+      req.user?.id ?? null,
+      id,
+      JSON.stringify({ email: parsed.data.email.toLowerCase(), role: parsed.data.role, name: parsed.data.name }),
+      req.ip ?? null,
+    ]);
+    await client.query("COMMIT");
     res.status(201).json({ id, totpRequired: true });
-  } catch (error: any) {
-    res.status(409).json({ error: "Email already exists" });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+    if (code === "23505") return res.status(409).json({ error: "Email already exists" });
+    throw error;
+  } finally {
+    client.release();
   }
 });
 
 app.patch("/admin/users/:id", requireRole("OWNER"), async (req, res) => {
   const parsed = z.object({ role: z.enum(["OWNER", "CEO", "ACCOUNTS"]).optional(), active: z.boolean().optional() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  if (parsed.data.role === undefined && parsed.data.active === undefined) {
+    return res.status(400).json({ error: "Provide a role or active status to update" });
+  }
   const entryId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-  const before = (await pool.query(`SELECT "role","active" FROM "User" WHERE "id"=$1`, [entryId])).rows[0];
-  if (!before) return res.status(404).json({ error: "User not found" });
-  await pool.query(`UPDATE "User" SET "role"=COALESCE($1,"role"),"active"=COALESCE($2,"active"),"updatedAt"=CURRENT_TIMESTAMP WHERE "id"=$3`,
-    [parsed.data.role ?? null, parsed.data.active ?? null, entryId]);
-  await audit(req.user?.id, "UPDATE_USER", "User", entryId, before, parsed.data);
-  res.json({ id: entryId, updated: true });
+  if (entryId === req.user?.id && (parsed.data.active === false || (parsed.data.role !== undefined && parsed.data.role !== "OWNER"))) {
+    return res.status(409).json({ error: "You cannot deactivate or demote your own account" });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const activeOwners = await client.query(`
+      SELECT "id" FROM "User" WHERE "role"='OWNER' AND "active"=true ORDER BY "id" FOR UPDATE
+    `);
+    const before = (await client.query(
+      `SELECT "role","active" FROM "User" WHERE "id"=$1 FOR UPDATE`,
+      [entryId],
+    )).rows[0];
+    if (!before) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "User not found" });
+    }
+    const removingActiveOwner = before.role === "OWNER" && before.active
+      && (parsed.data.active === false || (parsed.data.role !== undefined && parsed.data.role !== "OWNER"));
+    if (removingActiveOwner && activeOwners.rows.every((owner) => owner.id === entryId)) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "At least one active Owner must remain" });
+    }
+    await client.query(`
+      UPDATE "User" SET "role"=COALESCE($1,"role"),"active"=COALESCE($2,"active"),"updatedAt"=CURRENT_TIMESTAMP
+      WHERE "id"=$3
+    `, [parsed.data.role ?? null, parsed.data.active ?? null, entryId]);
+    await client.query(`
+      INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","beforeJson","afterJson","ip","timestamp")
+      VALUES (gen_random_uuid()::text,$1,'UPDATE_USER','User',$2,$3,$4,$5,CURRENT_TIMESTAMP)
+    `, [
+      req.user?.id ?? null,
+      entryId,
+      JSON.stringify(before),
+      JSON.stringify(parsed.data),
+      req.ip ?? null,
+    ]);
+    await client.query("COMMIT");
+    res.json({ id: entryId, updated: true });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 });
 
 app.get("/admin/password-reset-requests", requireRole("OWNER"), async (_req, res) => {

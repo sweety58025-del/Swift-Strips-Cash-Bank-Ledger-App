@@ -51,6 +51,8 @@ test("renders live summary data returned by the API", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Ledger overview" })).toBeVisible();
   await expect(page.locator(".dashboard-company-logo")).toHaveAttribute("src", "/swift_logo.png");
   await expect(page.locator(".workspace-brand-logo")).toHaveAttribute("src", "/swift_logo.png");
+  await expect.poll(() => page.locator(".app-layout").evaluate((element) => getComputedStyle(element).fontFamily))
+    .toContain("Inter Variable");
   await expect(page.getByText("Swift Strips India Private Limited").first()).toBeVisible();
   await expect(page.getByText("Example Supplier")).toBeVisible();
   await expect(page.getByText("₹12,345").first()).toBeVisible();
@@ -153,6 +155,55 @@ test("saves the transfer and cash distribution through one exchange request", as
   });
 });
 
+test("creates a user and reveals the initial credentials once", async ({ page }) => {
+  let submitted: Record<string, unknown> | undefined;
+  const users = [{
+    id: "owner-1",
+    email: "owner@example.test",
+    name: "Finance Owner",
+    role: "OWNER",
+    active: true,
+    totpEnabled: true,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  }];
+  await page.route("**/api/admin/users", async (route) => {
+    if (route.request().method() === "POST") {
+      submitted = route.request().postDataJSON();
+      users.push({
+        id: "user-2",
+        email: String(submitted.email),
+        name: String(submitted.name),
+        role: String(submitted.role),
+        active: true,
+        totpEnabled: false,
+        createdAt: "2026-12-12T00:00:00.000Z",
+      });
+      await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ id: "user-2", totpRequired: true }) });
+      return;
+    }
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: users }) });
+  });
+
+  await page.goto("/#users");
+  await expect(page.getByRole("heading", { name: "Users", exact: true })).toBeVisible();
+  await page.getByLabel("Full name").fill("Accounts Teammate");
+  await page.getByLabel("Email address").fill("accounts@example.test");
+  await page.getByLabel("Access role").selectOption("ACCOUNTS");
+  await page.getByRole("button", { name: "Create user" }).click();
+
+  await expect(page.getByRole("status")).toContainText("Account created");
+  await expect(page.getByText("Accounts Teammate")).toBeVisible();
+  const initialPassword = await page.getByLabel("Initial password").inputValue();
+  expect(initialPassword).toMatch(/^[a-f0-9]{48}$/);
+  expect(submitted).toMatchObject({
+    email: "accounts@example.test",
+    name: "Accounts Teammate",
+    role: "ACCOUNTS",
+    password: initialPassword,
+  });
+  await expect(page.getByText("Setup required")).toBeVisible();
+});
+
 test("dark theme styles data panels and cards across workspace pages", async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem("swift-ledger-theme", "light"));
   await page.goto("/#vendors");
@@ -165,4 +216,20 @@ test("dark theme styles data panels and cards across workspace pages", async ({ 
     .toBe("rgb(17, 29, 49)");
   await expect.poll(() => page.locator("body").evaluate((element) => getComputedStyle(element).backgroundColor))
     .toBe("rgb(12, 20, 35)");
+});
+
+test("opens mobile navigation as a drawer and closes after page selection", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/#dashboard");
+
+  const sidebar = page.locator(".app-sidebar");
+  await expect(sidebar).toBeHidden();
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  await expect(sidebar).toBeVisible();
+  await expect(sidebar.getByRole("link", { name: "Vendors" })).toBeVisible();
+  await sidebar.getByRole("link", { name: "Vendors" }).click();
+
+  await expect(page).toHaveURL(/#vendors$/);
+  await expect(sidebar).toBeHidden();
+  await expect(page.getByRole("heading", { name: "Vendors", exact: true })).toBeVisible();
 });
