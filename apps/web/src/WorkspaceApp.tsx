@@ -34,7 +34,7 @@ const indian = new Intl.NumberFormat("en-IN", { style: "currency", currency: "IN
 const rupees = (paise: string) => indian.format(Number(paise) / 100);
 
 async function api(path: string, options?: RequestInit) {
-  const response = await fetch(path, { ...options, headers: { "Content-Type": "application/json", ...options?.headers }, credentials: "include" });
+  const response = await fetch(path, { ...options, cache: "no-store", headers: { "Content-Type": "application/json", ...options?.headers }, credentials: "include" });
   if (!response.ok) {
     let message = "Request failed";
     try { message = (await response.json()).error ?? message; } catch { message = await response.text(); }

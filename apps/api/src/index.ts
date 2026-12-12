@@ -12,6 +12,7 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import QRCode from "qrcode";
 import { describeVendorBalance, distributionRemainder } from "./ledger";
+import { encryptVendorAccountNo, hashVendorAccountNo } from "./vendor-account-security";
 
 const app = express();
 const pool = new pg.Pool({
@@ -519,16 +520,43 @@ app.post("/vendors", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   const parsed = z.object({ name: z.string().min(2), phone: z.string().min(10), bankHolder: z.string().min(2), bankName: z.string().min(2), accountNo: z.string().min(6), ifsc: z.string().regex(/^[A-Z]{4}0[A-Z0-9]{6}$/), gstinPan: z.string().optional(), notes: z.string().optional(), idempotencyKey: z.string().uuid() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const data = parsed.data;
+  const accountHash = hashVendorAccountNo(data.accountNo);
+  const encryptedAccount = encryptVendorAccountNo(data.accountNo);
+  const existing = await pool.query(
+    `SELECT v."id" FROM "Vendor" v
+     LEFT JOIN "VendorBankAccount" a ON a."vendorId"=v."id"
+     WHERE v."phone"=$1 OR a."accountNoHash"=$2`,
+    [data.phone, accountHash],
+  );
+  if (existing.rowCount) return res.status(409).json({ error: "Duplicate phone or account number" });
+
+  const client = await pool.connect();
+  const id = `vendor-${randomUUID()}`;
+  const bankAccountId = `vendor-bank-${randomUUID()}`;
   try {
-    const existing = await pool.query(`SELECT "id" FROM "Vendor" WHERE "phone"=$1 OR "accountNoEncrypted"=$2`, [data.phone, data.accountNo]);
-    if (existing.rowCount) return res.status(409).json({ error: "Duplicate phone or account number" });
-    const id = `vendor-${randomUUID()}`;
-    await pool.query(`INSERT INTO "Vendor" ("id","name","phone","bankHolder","bankName","accountNoEncrypted","accountNoLast4","ifsc","gstinPan","notes","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
-      [id, data.name, data.phone, data.bankHolder, data.bankName, data.accountNo, data.accountNo.slice(-4), data.ifsc, data.gstinPan ?? null, data.notes ?? null]);
-    await audit(req.user?.id, "CREATE_VENDOR", "Vendor", id, null, data);
+    await client.query("BEGIN");
+    await client.query(
+      `INSERT INTO "Vendor" ("id","displayName","phone","notes","createdAt","updatedAt")
+       VALUES ($1,$2,$3,$4,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+      [id, data.name, data.phone, data.notes ?? null],
+    );
+    await client.query(
+      `INSERT INTO "VendorBankAccount" ("id","vendorId","label","bankName","accountNoEncrypted","accountNoHash","accountNoLast4","ifsc","isDefault","active","createdAt","updatedAt")
+       VALUES ($1,$2,'Primary',$3,$4,$5,$6,$7,true,true,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+      [bankAccountId, id, data.bankName, encryptedAccount, accountHash, data.accountNo.slice(-4), data.ifsc],
+    );
+    await client.query(
+      `INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","afterJson","ip","timestamp")
+       VALUES (gen_random_uuid()::text,$1,'CREATE_VENDOR','Vendor',$2,$3,$4,CURRENT_TIMESTAMP)`,
+      [req.user?.id ?? null, id, JSON.stringify({ name: data.name, phone: data.phone, bankName: data.bankName }), req.ip ?? null],
+    );
+    await client.query("COMMIT");
     res.status(201).json({ id, maskedAccountNo: `••••${data.accountNo.slice(-4)}` });
   } catch (error: any) {
+    await client.query("ROLLBACK");
     res.status(400).json({ error: error.message });
+  } finally {
+    client.release();
   }
 });
 
@@ -567,12 +595,22 @@ app.post("/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
     await client.query("BEGIN");
     const duplicate = await client.query(`SELECT "id" FROM "BankTransfer" WHERE "bankAccountId"=$1 AND "utr"=$2`, [parsed.data.bankAccountId, parsed.data.utr]);
     if (duplicate.rowCount) throw new Error("Duplicate UTR for this bank account");
-    const vendor = await client.query(`SELECT "status" FROM "Vendor" WHERE "id"=$1`, [parsed.data.vendorId]);
+    const vendor = await client.query(`
+      SELECT v."status",account."id" AS "vendorBankAccountId"
+      FROM "Vendor" v
+      LEFT JOIN LATERAL (
+        SELECT a."id" FROM "VendorBankAccount" a
+        WHERE a."vendorId"=v."id" AND a."active"=true
+        ORDER BY a."isDefault" DESC,a."createdAt" LIMIT 1
+      ) account ON true
+      WHERE v."id"=$1
+    `, [parsed.data.vendorId]);
     if (!vendor.rowCount) throw new Error("Vendor not found");
     if (vendor.rows[0].status === "DISPUTED" || vendor.rows[0].status === "BLOCKED") throw new Error("Vendor is disputed or blocked");
+    if (!vendor.rows[0].vendorBankAccountId) throw new Error("Vendor has no active bank account");
     const id = `transfer-${randomUUID()}`;
-    await client.query(`INSERT INTO "BankTransfer" ("id","vendorId","bankAccountId","userId","date","amountPaise","utr","purpose","invoiceNo","state","idempotencyKey","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'POSTED',$10,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
-      [id, parsed.data.vendorId, parsed.data.bankAccountId, req.user?.id ?? "seed-owner", parsed.data.date, parsed.data.amountPaise, parsed.data.utr, parsed.data.purpose, parsed.data.invoiceNo ?? null, parsed.data.idempotencyKey]);
+    await client.query(`INSERT INTO "BankTransfer" ("id","vendorId","vendorBankAccountId","bankAccountId","userId","date","amountPaise","utr","purpose","invoiceNo","state","idempotencyKey","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'POSTED',$11,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+      [id, parsed.data.vendorId, vendor.rows[0].vendorBankAccountId, parsed.data.bankAccountId, req.user?.id ?? "seed-owner", parsed.data.date, parsed.data.amountPaise, parsed.data.utr, parsed.data.purpose, parsed.data.invoiceNo ?? null, parsed.data.idempotencyKey]);
     await client.query("COMMIT");
     await audit(req.user?.id, "CREATE_TRANSFER", "BankTransfer", id, null, parsed.data, req.ip);
     res.status(201).json({ id });
@@ -641,8 +679,8 @@ app.post("/entries/:id/reverse", requireRole("OWNER", "ACCOUNTS"), async (req, r
     if (original.isReversal || original.state === "REVERSED") throw new Error("Entry is already reversed");
     const offsetId = `${table === "BankTransfer" ? "transfer" : "receipt"}-reverse-${randomUUID()}`;
     if (table === "BankTransfer") {
-      await client.query(`INSERT INTO "BankTransfer" ("id","vendorId","bankAccountId","userId","date","amountPaise","utr","purpose","remarks","state","isReversal","reversesId","idempotencyKey","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,$7,'Reversal',$8,'REVERSED',true,$9,$10,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
-        [offsetId, original.vendorId, original.bankAccountId, req.user?.id ?? "seed-owner", original.date, original.amountPaise, `REV-${original.utr}`, parsed.data.reason, entryId, parsed.data.idempotencyKey]);
+      await client.query(`INSERT INTO "BankTransfer" ("id","vendorId","vendorBankAccountId","bankAccountId","userId","date","amountPaise","utr","purpose","remarks","state","isReversal","reversesId","idempotencyKey","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'Reversal',$9,'REVERSED',true,$10,$11,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+        [offsetId, original.vendorId, original.vendorBankAccountId, original.bankAccountId, req.user?.id ?? "seed-owner", original.date, original.amountPaise, `REV-${original.utr}`, parsed.data.reason, entryId, parsed.data.idempotencyKey]);
     } else {
       await client.query(`INSERT INTO "CashReceipt" ("id","vendorId","userId","date","amountPaise","receivedBy","purpose","remarks","state","isReversal","reversesId","idempotencyKey","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,'Reversal',$7,'REVERSED',true,$8,$9,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
         [offsetId, original.vendorId, req.user?.id ?? "seed-owner", original.date, original.amountPaise, original.receivedBy, parsed.data.reason, entryId, parsed.data.idempotencyKey]);

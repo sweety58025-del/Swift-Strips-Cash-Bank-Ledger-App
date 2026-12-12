@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --brand: #0055ff;
   --brand-dark: #003092;
   --ink: #070d18;
@@ -142,17 +143,69 @@ h1 { margin-bottom: 8px; font-size: clamp(34px, 5vw, 56px); line-height: 1.04; l
 }
 
 :root[data-theme="dark"] {
+  color-scheme: dark;
+  --brand: #78a8ff;
   --ink: #edf3ff;
   --muted: #9caac0;
   --surface: #111d31;
   --canvas: #0c1423;
   --line: #28374e;
   --brand-dark: #91b4ff;
+  --green: #72d49a;
+  --amber: #f3bd69;
+  --red: #ff8e86;
   --shadow: 0 2px 10px rgba(0,0,0,.2);
   --chart-grid: #28374e;
   --chart-label: #9caac0;
 }
 :root:not([data-theme="dark"]) { --chart-grid: #e6eaf0; --chart-label: #788599; }
+body { background: var(--canvas); color: var(--ink); }
+:root[data-theme="dark"] .app-layout { --sidebar-bg: #080f1c; }
+:root[data-theme="dark"] .vendor-card,
+:root[data-theme="dark"] .login-card,
+:root[data-theme="dark"] .top-header { background: var(--surface); color: var(--ink); }
+:root[data-theme="dark"] .top-header nav { color: var(--muted); }
+:root[data-theme="dark"] .top-header nav a.active { color: var(--ink); }
+:root[data-theme="dark"] .login-card input,
+:root[data-theme="dark"] .exchange-form input,
+:root[data-theme="dark"] .exchange-form select { background: var(--canvas); color: var(--ink); }
+:root[data-theme="dark"] .kpi-card.green .kpi-icon,
+:root[data-theme="dark"] .status-chip.active,
+:root[data-theme="dark"] .success-box,
+:root[data-theme="dark"] .inline-success { background: #173c2c; color: #a4e7bd; border-color: #2b6246; }
+:root[data-theme="dark"] .kpi-card.red .kpi-icon,
+:root[data-theme="dark"] .status-chip.blocked,
+:root[data-theme="dark"] .error-box,
+:root[data-theme="dark"] .inline-error { background: #3a2028; color: #ffb8b2; border-color: #754044; }
+:root[data-theme="dark"] .kpi-card.amber .kpi-icon,
+:root[data-theme="dark"] .warning-box,
+:root[data-theme="dark"] .count-badge { background: #3d321f; color: #f5d08b; border-color: #68522c; }
+:root[data-theme="dark"] .kpi-card.blue .kpi-icon,
+:root[data-theme="dark"] .empty-state-block > span,
+:root[data-theme="dark"] .feature-pending-icon,
+:root[data-theme="dark"] .feed-avatar,
+:root[data-theme="dark"] .vendor-avatar,
+:root[data-theme="dark"] .status-chip { background: #1b2c49; color: #a9c5ff; }
+:root[data-theme="dark"] .vendor-card .status-chip.disputed { background: #332743; color: #d3b5ff; }
+:root[data-theme="dark"] .status-chip.archived,
+:root[data-theme="dark"] .status-pill { background: #293548; color: #c0ccdb; }
+:root[data-theme="dark"] .stepper { background: var(--canvas); }
+:root[data-theme="dark"] .stepper span.current b { background: #1b2c49; }
+:root[data-theme="dark"] .text-button,
+:root[data-theme="dark"] .panel-footer-link,
+:root[data-theme="dark"] .mobile-tabs .active,
+:root[data-theme="dark"] .ledger-tabs button.active,
+:root[data-theme="dark"] .stepper span.current,
+:root[data-theme="dark"] .entry-type.transfer { color: #8bb2ff; }
+:root[data-theme="dark"] .primary-button { background: #2867df; color: #fff; }
+:root[data-theme="dark"] .entry-type.receipt,
+:root[data-theme="dark"] .position-bar .owes-us-stat strong { color: #72d49a; }
+:root[data-theme="dark"] .position-bar .we-owe-stat strong { color: #ff8e86; }
+:root[data-theme="dark"] .mobile-new-tab > span:first-child { background: #2867df; }
+:root[data-theme="dark"] .activity-dot { box-shadow: 0 0 0 5px #173c2c; }
+:root[data-theme="dark"] .activity-dot.amber { box-shadow: 0 0 0 5px #3d321f; }
+:root[data-theme="dark"] .bar-track { background: #28374e; }
+:root[data-theme="dark"] .skeleton-card { background: linear-gradient(90deg, #1a2940 25%, #28374e 50%, #1a2940 75%); }
 .app-layout { --sidebar-bg: #011845; --sidebar-text: #d3def3; --sidebar-muted: #93a6c8; display: grid; grid-template-columns: 264px minmax(0,1fr); min-height: 100vh; background: var(--canvas); color: var(--ink); }
 .app-layout.sidebar-collapsed { grid-template-columns: 72px minmax(0,1fr); }
 .app-sidebar { position: sticky; top: 0; z-index: 20; height: 100vh; display: flex; flex-direction: column; padding: 18px 12px 12px; overflow: hidden; background: var(--sidebar-bg); color: var(--sidebar-text); }
