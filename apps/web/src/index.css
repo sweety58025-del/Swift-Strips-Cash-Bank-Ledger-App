@@ -211,11 +211,12 @@ body { background: var(--canvas); color: var(--ink); }
 .app-sidebar { position: sticky; top: 0; z-index: 20; height: 100vh; display: flex; flex-direction: column; padding: 18px 12px 12px; overflow: hidden; background: var(--sidebar-bg); color: var(--sidebar-text); }
 .workspace-brand { display: flex; align-items: center; gap: 11px; height: 44px; margin: 0 8px 18px; }
 .workspace-brand .brand-mark { width: 36px; height: 36px; flex: 0 0 36px; border-radius: 10px; background: #0055ff; color: white; font-size: 13px; }
+.workspace-brand-logo { width:36px;height:36px;flex:0 0 36px;border-radius:50%;background:#fff;object-fit:contain; }
 .workspace-brand-copy strong,.workspace-brand-copy small,.workspace-switch strong,.workspace-switch small { display:block; white-space:nowrap; }
 .workspace-brand-copy strong { font-size: 14px; color: white; }
 .workspace-brand-copy small { margin-top: 2px; color: var(--sidebar-muted); font-size: 11px; }
 .workspace-switch { display:flex; align-items:center; gap:10px; min-height:52px; padding:8px 9px; border:1px solid #ffffff20; border-radius:9px; background:#ffffff0b; margin-bottom:22px; }
-.workspace-switch>span { display:grid;place-items:center;width:30px;height:30px;border-radius:8px;background:#d9e7ff;color:#003092;font-size:11px;font-weight:800;flex:0 0 30px; }
+.workspace-switch-logo { width:30px;height:30px;flex:0 0 30px;border-radius:50%;background:#fff;object-fit:contain; }
 .workspace-switch div { flex:1; min-width:0; }.workspace-switch strong{font-size:11px;color:#fff;overflow:hidden;text-overflow:ellipsis}.workspace-switch small{margin-top:3px;color:var(--sidebar-muted);font-size:10px}
 .sidebar-nav { flex:1; overflow:auto; scrollbar-width:thin; scrollbar-color:#ffffff30 transparent; }
 .nav-group { margin:0 0 19px; }.nav-group-label { display:block;padding:0 10px 7px;color:var(--sidebar-muted);font-size:10px;font-weight:800;letter-spacing:.11em;text-transform:uppercase; }
@@ -306,7 +307,9 @@ body { background: var(--canvas); color: var(--ink); }
   color: #fff;
 }
 .dashboard-heading-copy { position: relative; z-index: 1; }
-.dashboard-company-name { margin: 0 0 9px; color: #b7d0ff; font-size: 10px; font-weight: 800; letter-spacing: .14em; text-transform: uppercase; }
+.dashboard-brand-lockup { display:flex;align-items:center;gap:12px;margin-bottom:8px; }
+.dashboard-company-logo { width:42px;height:42px;flex:0 0 42px;border-radius:50%;background:#fff;object-fit:contain;box-shadow:0 2px 8px #0002; }
+.dashboard-company-name { margin: 0; color: #b7d0ff; font-size: 10px; font-weight: 800; letter-spacing: .14em; text-transform: uppercase; }
 .dashboard-heading h1 { color: #fff; font-size: clamp(29px, 3vw, 38px); letter-spacing: -.045em; }
 .dashboard-heading p:not(.dashboard-company-name) { margin: 7px 0 0; color: #c5d5ef; font-size: 12px; }
 .dashboard-heading .page-actions { position: relative; z-index: 3; }

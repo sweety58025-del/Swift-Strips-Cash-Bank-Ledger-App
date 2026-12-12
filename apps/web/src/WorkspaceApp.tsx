@@ -28,7 +28,7 @@ type Summary = {
   recentExchanges: Array<{ id: string; date: string; vendorId: string; vendorName: string; type: string; amountPaise: string; state: string; reference: string }>;
 };
 
-type Vendor = { id: string; name: string; phone: string; status: string; accountNoLast4: string; netPaise: string; statusText: string; pendingDays?: number };
+type Vendor = { id: string; name: string; phone: string | null; status: string; accountNoLast4: string; netPaise: string; statusText: string; pendingDays?: number };
 type DateFilter = { from: string; to: string; label: string };
 
 const indian = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 });
@@ -163,7 +163,7 @@ function Dashboard({ dateFilter, onDateFilterChange }: { dateFilter: DateFilter;
   return (
     <main className="workspace-main dashboard-page">
       <header className="page-heading dashboard-heading">
-        <div className="dashboard-heading-copy"><p className="dashboard-company-name">Swift Strips India Private Limited</p><h1>Ledger overview</h1><p>{new Intl.DateTimeFormat("en-IN", { dateStyle: "full" }).format(new Date(summary.asOf))} · Live balances · Activity: {dateFilter.label}</p></div>
+        <div className="dashboard-heading-copy"><div className="dashboard-brand-lockup"><img className="dashboard-company-logo" src="/swift_logo.png" alt="" /><p className="dashboard-company-name">Swift Strips India Private Limited</p></div><h1>Ledger overview</h1><p>{new Intl.DateTimeFormat("en-IN", { dateStyle: "full" }).format(new Date(summary.asOf))} · Live balances · Activity: {dateFilter.label}</p></div>
         <div className="page-actions"><DateRangeControl value={dateFilter} onChange={onDateFilterChange} /><button className="secondary-button" type="button" onClick={() => window.print()}><FileText size={16} /> Export</button></div>
       </header>
 
@@ -281,7 +281,7 @@ function Vendors() {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("All vendors");
   const [addOpen, setAddOpen] = useState(false);
-  const [vendorForm, setVendorForm] = useState({ name: "", phone: "", bankHolder: "", bankName: "", accountNo: "", ifsc: "" });
+  const [vendorForm, setVendorForm] = useState({ name: "", phone: "", bankHolder: "", bankName: "", accountNo: "", ifsc: "", gstinPan: "" });
   const [saving, setSaving] = useState(false);
   const [success, setSuccess] = useState("");
   const [view, setView] = useState<"table" | "grid">("table");
@@ -295,7 +295,7 @@ function Vendors() {
 
   const visible = vendors.filter((vendor) => {
     const net = BigInt(vendor.netPaise);
-    const matchesText = `${vendor.name} ${vendor.phone}`.toLowerCase().includes(query.toLowerCase());
+    const matchesText = `${vendor.name} ${vendor.phone ?? ""}`.toLowerCase().includes(query.toLowerCase());
     const matchesFilter = filter === "All vendors"
       || (filter === "Owes us" && net < 0n)
       || (filter === "We owe" && net > 0n)
@@ -315,7 +315,7 @@ function Vendors() {
     setSuccess("");
     try {
       await api("/api/vendors", { method: "POST", body: JSON.stringify({ ...vendorForm, idempotencyKey: crypto.randomUUID() }) });
-      setVendorForm({ name: "", phone: "", bankHolder: "", bankName: "", accountNo: "", ifsc: "" });
+      setVendorForm({ name: "", phone: "", bankHolder: "", bankName: "", accountNo: "", ifsc: "", gstinPan: "" });
       setAddOpen(false);
       setSuccess("Vendor added.");
       await loadVendors();
@@ -325,18 +325,18 @@ function Vendors() {
 
   return (
     <main className="workspace-main">
-      <header className="page-heading"><div><p className="eyebrow">Vendor master</p><h1>Vendors</h1><p>{loading ? "Loading connected ledger…" : `${vendors.length} vendor records · balances from posted entries`}</p></div><button className="primary-button" onClick={() => setAddOpen((open) => !open)}><Plus size={17} /> Add vendor</button></header>
+      <header className="page-heading"><div><p className="eyebrow">Vendor master</p><h1>Vendors</h1><p>{loading ? "Loading connected ledger…" : `${vendors.length} vendor records · balances from posted entries`}</p></div><button className="primary-button" type="button" onClick={() => setAddOpen((open) => !open)}><Plus size={17} /> Add vendor</button></header>
       {error && <div className="inline-error" role="alert">{error}<button onClick={() => void loadVendors()}>Retry</button></div>}
       {success && <div className="inline-success" role="status">{success}</div>}
-      {addOpen && <section className="panel add-vendor-panel"><div className="panel-heading"><h2>Add vendor</h2><button className="icon-button" aria-label="Close form" onClick={() => setAddOpen(false)}><X size={18} /></button></div><form className="vendor-create-form" onSubmit={createVendor}>{([
-        ["name", "Vendor name"], ["phone", "Phone"], ["bankHolder", "Account holder"], ["bankName", "Bank name"], ["accountNo", "Account number"], ["ifsc", "IFSC"],
-      ] as const).map(([field, label]) => <label key={field}>{label}<input required value={vendorForm[field]} onChange={(event) => setVendorForm({ ...vendorForm, [field]: event.target.value })} /></label>)}<button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Save vendor"}</button></form></section>}
+      {addOpen && <section className="panel add-vendor-panel"><div className="panel-heading"><h2>Add vendor</h2><button className="icon-button" type="button" aria-label="Close form" onClick={() => setAddOpen(false)}><X size={18} /></button></div><form className="vendor-create-form" onSubmit={createVendor}>{([
+        ["name", "Vendor name"], ["phone", "Phone"], ["bankHolder", "Account holder"], ["bankName", "Bank name"], ["accountNo", "Account number"], ["ifsc", "IFSC"], ["gstinPan", "GSTIN / PAN"],
+      ] as const).map(([field, label]) => <label key={field}>{label}<input required={field !== "gstinPan"} value={vendorForm[field]} onChange={(event) => setVendorForm({ ...vendorForm, [field]: event.target.value })} /></label>)}<button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Save vendor"}</button></form></section>}
       <section className="panel vendor-list-panel">
         <div className="list-toolbar"><label className="inline-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search name or phone" /></label><div className="filter-chips">{["All vendors", "Owes us", "We owe", "Disputed", "Settled"].map((item) => <button className={filter === item ? "selected" : ""} onClick={() => setFilter(item)} key={item}>{item}</button>)}</div><div className="view-toggle"><button className={view === "table" ? "selected" : ""} onClick={() => setView("table")} aria-label="Table view"><FileText size={16} /></button><button className={view === "grid" ? "selected" : ""} onClick={() => setView("grid")} aria-label="Grid view"><LayoutDashboard size={16} /></button></div></div>
         {loading ? <div className="list-skeleton"><div /><div /><div /></div> : !visible.length ? <EmptyState title={query || filter !== "All vendors" ? "No vendors match these filters" : "No vendor records in this ledger"} detail={query || filter !== "All vendors" ? "Clear the search or choose another balance filter." : "The connected ledger currently contains no vendor rows. Add a vendor or ask your administrator to import the vendor master."} action={query || filter !== "All vendors" ? undefined : "Add first vendor"} onAction={() => setAddOpen(true)} /> : view === "grid" ? (
           <div className="vendor-grid">{visible.map((vendor) => <VendorCard vendor={vendor} key={vendor.id} />)}</div>
         ) : (
-          <div className="vendor-table-wrap"><table className="data-table"><thead><tr><th>Vendor</th><th>Balance</th><th>Oldest pending</th><th>Bank account</th><th>Status</th><th /></tr></thead><tbody>{visible.map((vendor) => <tr key={vendor.id} onClick={() => location.hash = `vendor/${vendor.id}`}><td><span className="vendor-avatar">{vendor.name.slice(0, 2).toUpperCase()}</span><strong>{vendor.name}</strong><small>{vendor.phone}</small></td><td><StatusText label={vendor.statusText} net={vendor.netPaise} /></td><td>{vendor.pendingDays ? `${vendor.pendingDays} days` : "—"}</td><td>•••• {vendor.accountNoLast4}</td><td><span className={`status-chip ${vendor.status.toLowerCase()}`}>{vendor.status.toLowerCase()}</span></td><td><MoreHorizontal size={17} /></td></tr>)}</tbody><tfoot><tr><td>{visible.length} vendors</td><td colSpan={5}>Balances are computed from posted ledger entries.</td></tr></tfoot></table></div>
+          <div className="vendor-table-wrap"><table className="data-table"><thead><tr><th>Vendor</th><th>Balance</th><th>Oldest pending</th><th>Bank account</th><th>Status</th><th /></tr></thead><tbody>{visible.map((vendor) => <tr key={vendor.id} onClick={() => location.hash = `vendor/${vendor.id}`}><td><span className="vendor-avatar">{vendor.name.slice(0, 2).toUpperCase()}</span><strong>{vendor.name}</strong><small>{vendor.phone ?? "Phone not provided"}</small></td><td><StatusText label={vendor.statusText} net={vendor.netPaise} /></td><td>{vendor.pendingDays ? `${vendor.pendingDays} days` : "—"}</td><td>•••• {vendor.accountNoLast4}</td><td><span className={`status-chip ${vendor.status.toLowerCase()}`}>{vendor.status.toLowerCase()}</span></td><td><MoreHorizontal size={17} /></td></tr>)}</tbody><tfoot><tr><td>{visible.length} vendors</td><td colSpan={5}>Balances are computed from posted ledger entries.</td></tr></tfoot></table></div>
         )}
       </section>
     </main>
@@ -398,7 +398,7 @@ function ExchangeForm() {
   const [custodies, setCustodies] = useState<{ id: string; name: string }[]>([]);
   const [vendorId, setVendorId] = useState("");
   const [bankAccountId, setBankAccountId] = useState("");
-  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [date, setDate] = useState(dateInputValue(new Date()));
   const [amount, setAmount] = useState("");
   const [utr, setUtr] = useState("");
   const [purpose, setPurpose] = useState("Site expenses");
@@ -431,8 +431,18 @@ function ExchangeForm() {
       setError("The Office and Home distribution split must equal the cash received.");
       return;
     }
+    const officeAccount = custodies.find((custody) => custody.name === "Office Cash Box");
+    const homeAccount = custodies.find((custody) => custody.name === "Home Custody");
+    if (receiptPaise > 0 && ((Number(office) > 0 && !officeAccount) || (Number(home) > 0 && !homeAccount))) {
+      setError("A required custody account is unavailable. Reload the page or contact an administrator.");
+      return;
+    }
+    const distributions = [
+      ...(officeAccount && Number(office) > 0 ? [{ custodyId: officeAccount.id, amountPaise: Number(office) * 100, handedTo: "Office Custodian" }] : []),
+      ...(homeAccount && Number(home) > 0 ? [{ custodyId: homeAccount.id, amountPaise: Number(home) * 100, handedTo: "Owner" }] : []),
+    ];
     try {
-      await api("/api/transfers", {
+      await api("/api/exchanges", {
         method: "POST",
         body: JSON.stringify({
           vendorId,
@@ -442,28 +452,16 @@ function ExchangeForm() {
           bankAccountId,
           purpose,
           idempotencyKey: crypto.randomUUID(),
+          ...(receiptPaise > 0 ? {
+            receipt: {
+              amountPaise: receiptPaise,
+              receivedBy,
+              idempotencyKey: crypto.randomUUID(),
+              distributions,
+            },
+          } : {}),
         }),
       });
-      if (receiptPaise > 0) {
-        const officeAccount = custodies.find((custody) => custody.name === "Office Cash Box");
-        const homeAccount = custodies.find((custody) => custody.name === "Home Custody");
-        const distributions = [
-          ...(officeAccount && Number(office) > 0 ? [{ custodyId: officeAccount.id, amountPaise: Number(office) * 100, handedTo: "Office Custodian" }] : []),
-          ...(homeAccount && Number(home) > 0 ? [{ custodyId: homeAccount.id, amountPaise: Number(home) * 100, handedTo: "Owner" }] : []),
-        ];
-        await api("/api/receipts", {
-          method: "POST",
-          body: JSON.stringify({
-            vendorId,
-            date,
-            amountPaise: receiptPaise,
-            receivedBy,
-            purpose,
-            idempotencyKey: crypto.randomUUID(),
-            distributions,
-          }),
-        });
-      }
       setMessage("Exchange saved successfully.");
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Unable to save exchange");
@@ -491,7 +489,7 @@ function ExchangeForm() {
           <p className="eyebrow">Cash received, if received now</p>
           <div className="form-grid">
             <label>Cash received (₹)<input type="number" min="0" step="1" value={received} onChange={(event) => setReceived(event.target.value)} /></label>
-            <label>Received by<input value={receivedBy} onChange={(event) => setReceivedBy(event.target.value)} /></label>
+            <label>Received by<input required={receiptPaise > 0} value={receivedBy} onChange={(event) => setReceivedBy(event.target.value)} /></label>
             <label>Office distribution (₹)<input type="number" min="0" step="1" value={office} onChange={(event) => setOffice(event.target.value)} /></label>
             <label>Home distribution (₹)<input type="number" min="0" step="1" value={home} onChange={(event) => setHome(event.target.value)} /></label>
           </div>
@@ -685,8 +683,8 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   return (
     <div className={`app-layout ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
       <aside className="app-sidebar">
-        <a className="workspace-brand" href="#dashboard"><span className="brand-mark">SS</span><span className="workspace-brand-copy"><strong>Swift Strips India</strong><small>Private Limited · Cash ledger</small></span></a>
-        <div className="workspace-switch"><span>SS</span><div><strong>Swift Strips India</strong><small>Private Limited · Finance</small></div><ChevronDown size={15} /></div>
+        <a className="workspace-brand" href="#dashboard"><img className="workspace-brand-logo" src="/swift_logo.png" alt="" /><span className="workspace-brand-copy"><strong>Swift Strips India</strong><small>Private Limited · Cash ledger</small></span></a>
+        <div className="workspace-switch"><img className="workspace-switch-logo" src="/swift_logo.png" alt="" /><div><strong>Swift Strips India</strong><small>Private Limited · Finance</small></div><ChevronDown size={15} /></div>
         <nav className="sidebar-nav" aria-label="Workspace navigation">
           {navGroups.map((group) => <section className="nav-group" key={group.title}><span className="nav-group-label">{group.title}</span>{group.items.map((item) => {
             const active = route === item.id || (vendorMatch && item.id === "vendors");

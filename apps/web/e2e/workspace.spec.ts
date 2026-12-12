@@ -47,7 +47,10 @@ test.beforeEach(async ({ page }) => {
 test("renders live summary data returned by the API", async ({ page }) => {
   await page.goto("/");
 
+  expect(await page.title()).toBe("Swift Cash Ledger");
   await expect(page.getByRole("heading", { name: "Ledger overview" })).toBeVisible();
+  await expect(page.locator(".dashboard-company-logo")).toHaveAttribute("src", "/swift_logo.png");
+  await expect(page.locator(".workspace-brand-logo")).toHaveAttribute("src", "/swift_logo.png");
   await expect(page.getByText("Swift Strips India Private Limited").first()).toBeVisible();
   await expect(page.getByText("Example Supplier")).toBeVisible();
   await expect(page.getByText("₹12,345").first()).toBeVisible();
@@ -85,6 +88,69 @@ test("explains an empty connected vendor list and opens the add form", async ({ 
   await expect(page.getByText(/connected ledger currently contains no vendor rows/)).toBeVisible();
   await page.getByRole("button", { name: "Add first vendor" }).click();
   await expect(page.getByRole("heading", { name: "Add vendor" })).toBeVisible();
+});
+
+test("submits all entered vendor details to the API", async ({ page }) => {
+  let submitted: Record<string, string> | undefined;
+  await page.route("**/api/vendors", async (route) => {
+    if (route.request().method() === "POST") {
+      submitted = route.request().postDataJSON();
+      await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ id: "vendor-2" }) });
+      return;
+    }
+    await route.fallback();
+  });
+  await page.goto("/#vendors");
+  await page.getByRole("button", { name: "Add vendor" }).click();
+  await page.getByLabel("Vendor name").fill("Second Supplier");
+  await page.getByLabel("Phone").fill("9876543210");
+  await page.getByLabel("Account holder").fill("Second Supplier Pvt Ltd");
+  await page.getByLabel("Bank name").fill("Example Bank");
+  await page.getByLabel("Account number").fill("123456789012");
+  await page.getByLabel("IFSC").fill("ABCD0123456");
+  await page.getByLabel("GSTIN / PAN").fill("27AAPFU0939F1ZV");
+  await page.getByRole("button", { name: "Save vendor" }).click();
+
+  await expect(page.getByRole("status")).toHaveText("Vendor added.");
+  expect(submitted).toMatchObject({
+    name: "Second Supplier",
+    bankHolder: "Second Supplier Pvt Ltd",
+    gstinPan: "27AAPFU0939F1ZV",
+  });
+});
+
+test("saves the transfer and cash distribution through one exchange request", async ({ page }) => {
+  let submitted: Record<string, unknown> | undefined;
+  await page.route("**/api/bank-accounts", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [{ id: "bank-1", name: "Current Account", bankName: "Example Bank", accountNoLast4: "1234" }] }),
+  }));
+  await page.route("**/api/custody", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [{ id: "office", name: "Office Cash Box" }, { id: "home", name: "Home Custody" }] }),
+  }));
+  await page.route("**/api/exchanges", async (route) => {
+    submitted = route.request().postDataJSON();
+    await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ id: "exchange-1" }) });
+  });
+
+  await page.goto("/#exchange");
+  await page.getByLabel("Vendor").selectOption("vendor-1");
+  await page.getByLabel("Company bank account").selectOption("bank-1");
+  await page.getByLabel("Transfer amount (₹)").fill("100");
+  await page.getByLabel("UTR / reference").fill("UTR123456");
+  await page.getByLabel("Cash received (₹)").fill("50");
+  await page.getByLabel("Office distribution (₹)").fill("50");
+  await page.getByRole("button", { name: "Review and save" }).click();
+
+  await expect(page.getByRole("status")).toHaveText("Exchange saved successfully.");
+  expect(submitted).toMatchObject({
+    vendorId: "vendor-1",
+    amountPaise: 10000,
+    receipt: { amountPaise: 5000, distributions: [{ custodyId: "office", amountPaise: 5000 }] },
+  });
 });
 
 test("dark theme styles data panels and cards across workspace pages", async ({ page }) => {

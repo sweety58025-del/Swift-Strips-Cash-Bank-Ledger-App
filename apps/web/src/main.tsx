@@ -16,9 +16,6 @@ for (const href of [interLatinFont, interLatinExtFont]) {
   preload.href = href
   document.head.append(preload)
 }
-const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
-if (favicon) favicon.href = '/swift_logo.png'
-
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />

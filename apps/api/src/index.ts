@@ -555,9 +555,24 @@ app.get("/bank-accounts", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_req, 
 });
 
 app.post("/vendors", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
-  const parsed = z.object({ name: z.string().min(2), phone: z.string().min(10), bankHolder: z.string().min(2), bankName: z.string().min(2), accountNo: z.string().min(6), ifsc: z.string().regex(/^[A-Z]{4}0[A-Z0-9]{6}$/), gstinPan: z.string().optional(), notes: z.string().optional(), idempotencyKey: z.string().uuid() }).safeParse(req.body);
+  const parsed = z.object({
+    name: z.string().trim().min(2),
+    phone: z.string().trim().min(10).max(20).regex(/^\+?[0-9\s()-]+$/),
+    bankHolder: z.string().trim().min(2),
+    bankName: z.string().trim().min(2),
+    accountNo: z.string().trim().regex(/^[0-9]{9,18}$/),
+    ifsc: z.string().trim().transform((value) => value.toUpperCase()).pipe(z.string().regex(/^[A-Z]{4}0[A-Z0-9]{6}$/)),
+    gstinPan: z.string().optional().transform((value) => value?.trim().toUpperCase() ?? ""),
+    notes: z.string().optional(),
+    idempotencyKey: z.string().uuid(),
+  }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const data = parsed.data;
+  const gstinPattern = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+  const panPattern = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
+  const gstin = gstinPattern.test(data.gstinPan) && panPattern.test(data.gstinPan.slice(2, 12)) ? data.gstinPan : null;
+  const pan = gstin ? gstin.slice(2, 12) : panPattern.test(data.gstinPan) ? data.gstinPan : null;
+  if (data.gstinPan && !gstin && !pan) return res.status(400).json({ error: "GSTIN/PAN is invalid" });
   const accountHash = hashVendorAccountNo(data.accountNo);
   const encryptedAccount = encryptVendorAccountNo(data.accountNo);
   const existing = await pool.query(
@@ -574,9 +589,9 @@ app.post("/vendors", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   try {
     await client.query("BEGIN");
     await client.query(
-      `INSERT INTO "Vendor" ("id","displayName","phone","notes","createdAt","updatedAt")
-       VALUES ($1,$2,$3,$4,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
-      [id, data.name, data.phone, data.notes ?? null],
+      `INSERT INTO "Vendor" ("id","displayName","legalName","phone","gstin","pan","notes","createdAt","updatedAt")
+       VALUES ($1,$2,$3,$4,$5,$6,$7,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+      [id, data.name, data.bankHolder, data.phone, gstin, pan, data.notes ?? null],
     );
     await client.query(
       `INSERT INTO "VendorBankAccount" ("id","vendorId","label","bankName","accountNoEncrypted","accountNoHash","accountNoLast4","ifsc","isDefault","active","createdAt","updatedAt")
@@ -645,6 +660,7 @@ app.post("/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
     `, [parsed.data.vendorId]);
     if (!vendor.rowCount) throw new Error("Vendor not found");
     if (vendor.rows[0].status === "DISPUTED" || vendor.rows[0].status === "BLOCKED") throw new Error("Vendor is disputed or blocked");
+    if (vendor.rows[0].status === "NEEDS_REVIEW") throw new Error("Vendor must be reviewed before transfers");
     if (!vendor.rows[0].vendorBankAccountId) throw new Error("Vendor has no active bank account");
     const id = `transfer-${randomUUID()}`;
     await client.query(`INSERT INTO "BankTransfer" ("id","vendorId","vendorBankAccountId","bankAccountId","userId","date","amountPaise","utr","purpose","invoiceNo","state","idempotencyKey","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'POSTED',$11,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
@@ -684,6 +700,150 @@ app.post("/receipts", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
     await client.query("ROLLBACK");
     res.status(400).json({ error: error.message });
   } finally { client.release(); }
+});
+
+const exchangeSchema = z.object({
+  vendorId: z.string().min(1),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((value) => {
+    const date = new Date(`${value}T00:00:00.000Z`);
+    return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+  }),
+  amountPaise: z.number().int().positive(),
+  utr: z.string().trim().min(6),
+  bankAccountId: z.string().min(1),
+  purpose: z.string().trim().min(1),
+  idempotencyKey: z.string().uuid(),
+  receipt: z.object({
+    amountPaise: z.number().int().positive(),
+    receivedBy: z.string().trim().min(1),
+    idempotencyKey: z.string().uuid(),
+    distributions: z.array(z.object({
+      custodyId: z.string().min(1),
+      amountPaise: z.number().int().positive(),
+      handedTo: z.string().trim().min(1),
+    })).min(1),
+  }).optional(),
+});
+
+app.post("/exchanges", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
+  const parsed = exchangeSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  const data = parsed.data;
+  if (data.receipt) {
+    try {
+      if (distributionRemainder(data.receipt.amountPaise, data.receipt.distributions.map((item) => item.amountPaise)) !== 0n) {
+        return res.status(400).json({ error: "Distributions must equal the receipt amount" });
+      }
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : "Invalid receipt distribution" });
+    }
+    if (new Set(data.receipt.distributions.map((item) => item.custodyId)).size !== data.receipt.distributions.length) {
+      return res.status(400).json({ error: "Each custody account may appear only once" });
+    }
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const duplicate = await client.query(
+      `SELECT "id" FROM "BankTransfer" WHERE "bankAccountId"=$1 AND "utr"=$2`,
+      [data.bankAccountId, data.utr],
+    );
+    if (duplicate.rowCount) throw new Error("Duplicate UTR for this bank account");
+
+    const vendor = await client.query(`
+      SELECT v."status",account."id" AS "vendorBankAccountId"
+      FROM "Vendor" v
+      LEFT JOIN LATERAL (
+        SELECT a."id" FROM "VendorBankAccount" a
+        WHERE a."vendorId"=v."id" AND a."active"=true
+        ORDER BY a."isDefault" DESC,a."createdAt" LIMIT 1
+      ) account ON true
+      WHERE v."id"=$1
+    `, [data.vendorId]);
+    if (!vendor.rowCount) throw new Error("Vendor not found");
+    if (vendor.rows[0].status === "DISPUTED" || vendor.rows[0].status === "BLOCKED") {
+      throw new Error("Vendor is disputed or blocked");
+    }
+    if (vendor.rows[0].status === "NEEDS_REVIEW") {
+      throw new Error("Vendor must be reviewed before transfers");
+    }
+    if (!vendor.rows[0].vendorBankAccountId) throw new Error("Vendor has no active bank account");
+
+    const companyBankAccount = await client.query(
+      `SELECT "id" FROM "BankAccount" WHERE "id"=$1 AND "active"=true`,
+      [data.bankAccountId],
+    );
+    if (!companyBankAccount.rowCount) throw new Error("Company bank account not found or inactive");
+
+    const receiptId = data.receipt ? `receipt-${randomUUID()}` : null;
+    if (data.receipt) {
+      const custodyIds = data.receipt.distributions.map((item) => item.custodyId);
+      const custodyAccounts = await client.query(
+        `SELECT "id" FROM "CustodyAccount" WHERE "id"=ANY($1::text[]) AND "active"=true`,
+        [custodyIds],
+      );
+      if (custodyAccounts.rowCount !== custodyIds.length) throw new Error("A custody account was not found or is inactive");
+    }
+
+    const transferId = `transfer-${randomUUID()}`;
+    await client.query(`
+      INSERT INTO "BankTransfer" (
+        "id","vendorId","vendorBankAccountId","bankAccountId","userId","date","amountPaise",
+        "utr","purpose","state","idempotencyKey","createdAt","updatedAt"
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'POSTED',$10,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+    `, [
+      transferId, data.vendorId, vendor.rows[0].vendorBankAccountId, data.bankAccountId,
+      req.user?.id ?? "seed-owner", data.date, data.amountPaise, data.utr, data.purpose,
+      data.idempotencyKey,
+    ]);
+
+    if (data.receipt && receiptId) {
+      await client.query(`
+        INSERT INTO "CashReceipt" (
+          "id","vendorId","userId","date","amountPaise","receivedBy","purpose","state",
+          "idempotencyKey","createdAt","updatedAt"
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,'FULLY_DISTRIBUTED',$8,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+      `, [
+        receiptId, data.vendorId, req.user?.id ?? "seed-owner", data.date,
+        data.receipt.amountPaise, data.receipt.receivedBy, data.purpose, data.receipt.idempotencyKey,
+      ]);
+      for (const distribution of data.receipt.distributions) {
+        await client.query(`
+          INSERT INTO "CashDistribution" (
+            "id","receiptId","custodyId","amountPaise","date","handedTo","acknowledged",
+            "state","idempotencyKey","createdAt","updatedAt"
+          ) VALUES ($1,$2,$3,$4,$5,$6,false,'PENDING_ACKNOWLEDGEMENT',$7,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+        `, [
+          `dist-${randomUUID()}`, receiptId, distribution.custodyId,
+          distribution.amountPaise, data.date, distribution.handedTo, randomUUID(),
+        ]);
+      }
+    }
+
+    const exchangeId = `exchange-${randomUUID()}`;
+    await client.query(`
+      INSERT INTO "Exchange" (
+        "id","vendorId","status","purpose","transferIds","receiptIds","createdAt","updatedAt"
+      ) VALUES ($1,$2,'OPEN',$3,$4,$5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+    `, [exchangeId, data.vendorId, data.purpose, [transferId], receiptId ? [receiptId] : []]);
+    await client.query(`
+      INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","afterJson","ip","timestamp")
+      VALUES ($1,$2,'CREATE_EXCHANGE','Exchange',$3,$4,$5,CURRENT_TIMESTAMP)
+    `, [
+      `audit-${randomUUID()}`, req.user?.id ?? null, exchangeId,
+      JSON.stringify({ transferId, receiptId }), req.ip ?? null,
+    ]);
+
+    await client.query("COMMIT");
+    res.status(201).json({ id: exchangeId, transferId, receiptId });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    const message = error instanceof Error ? error.message : "Unable to save exchange";
+    res.status(message.includes("Duplicate") ? 409 : 400).json({ error: message });
+  } finally {
+    client.release();
+  }
 });
 
 app.post("/distributions/:id/acknowledge", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
