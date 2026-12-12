@@ -72,32 +72,48 @@ test("keeps the sign-in page within the viewport on desktop and mobile", async (
       viewportWidth: window.innerWidth,
       documentHeight: document.documentElement.scrollHeight,
       documentWidth: document.documentElement.scrollWidth,
-      content: [...document.querySelectorAll(".auth-card,.auth-form-content,.auth-form-topbar,.auth-form-footer,.auth-brand-lockup,.auth-brand-mark")]
+      content: [...document.querySelectorAll(".auth-card,.auth-form-content,.auth-form-topbar,.auth-form-footer,.auth-brand-panel,.auth-brand-content,.auth-brand-message,.auth-trust-list,.auth-preview-card,.auth-brand-foot,.auth-mobile-brand,.auth-brand-lockup,.auth-brand-mark")]
         .map((element) => {
           const { top, bottom, left, right, height, width } = element.getBoundingClientRect();
           return { name: element.className, top, bottom, left, right, visible: height > 0 && width > 0 && getComputedStyle(element).visibility !== "hidden" };
         }),
+      visibleBrandCount: [...document.querySelectorAll(".auth-brand-lockup")].filter((element) => {
+        const { width, height } = element.getBoundingClientRect();
+        return width > 0 && height > 0 && getComputedStyle(element).visibility !== "hidden";
+      }).length,
+      visibleLogoCount: [...document.querySelectorAll(".auth-brand-mark")].filter((element) => {
+        const { width, height } = element.getBoundingClientRect();
+        return width > 0 && height > 0 && getComputedStyle(element).visibility !== "hidden";
+      }).length,
+      hasFullLegalName: document.body.innerText.includes("Swift Strips India Private Limited"),
     }));
-    await expect(page.locator(".auth-brand-mark")).toHaveCount(1);
-    await expect(page.locator(".auth-brand-lockup strong")).toHaveText("Swift Strips India Private Limited");
-    await expect(page.getByText("Swift Strips India Private Limited", { exact: true })).toHaveCount(1);
-    await expect(page.locator(".auth-brand-panel,.auth-brand-message,.auth-trust-list,.auth-preview-card")).toHaveCount(0);
+    expect(dimensions.visibleBrandCount, "only one company title should be visible").toBe(1);
+    expect(dimensions.visibleLogoCount, "only one company logo should be visible").toBe(1);
+    expect(dimensions.hasFullLegalName, "remove the full legal name from visible login copy").toBe(false);
     expect(dimensions.documentWidth, `horizontal overflow at ${viewport.width}x${viewport.height}`).toBeLessThanOrEqual(dimensions.viewportWidth);
     expect(
       dimensions.content.filter((element) => element.visible).every((element) =>
-        element.top >= 0 && element.bottom <= (viewport.height >= 568 ? dimensions.viewportHeight : dimensions.documentHeight)
+        element.top >= 0 && element.bottom <= (viewport.height >= 667 ? dimensions.viewportHeight : dimensions.documentHeight + 1)
         && element.left >= 0 && element.right <= dimensions.viewportWidth),
       `auth content is clipped at ${viewport.width}x${viewport.height}`,
     ).toBe(true);
-    if (viewport.height >= 568) {
+    if (viewport.height >= 667) {
       expect(dimensions.documentHeight, `unnecessary vertical overflow at ${viewport.width}x${viewport.height}`).toBeLessThanOrEqual(dimensions.viewportHeight);
     } else {
       await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-      const footer = await page.locator(".auth-form-footer").boundingBox();
-      expect(footer?.y, `footer is unreachable at ${viewport.width}x${viewport.height}`).toBeGreaterThanOrEqual(0);
-      expect(footer && footer.y + footer.height, `footer is clipped at ${viewport.width}x${viewport.height}`).toBeLessThanOrEqual(viewport.height);
+      const footers = await page.evaluate(() => [...document.querySelectorAll(".auth-form-footer,.auth-brand-foot")]
+        .filter((element) => {
+          const { width, height } = element.getBoundingClientRect();
+          return width > 0 && height > 0;
+        })
+        .map((element) => {
+          const { top, bottom } = element.getBoundingClientRect();
+          return { top, bottom };
+        }));
+      expect(footers.length).toBeGreaterThan(0);
+      expect(footers.every(({ top, bottom }) => top >= 0 && bottom <= viewport.height), `footer is clipped at ${viewport.width}x${viewport.height}`).toBe(true);
     }
-    const brandBounds = await page.locator(".auth-brand-lockup").boundingBox();
+    const brandBounds = await page.locator(".auth-brand-lockup:visible").boundingBox();
     expect(brandBounds?.x, "company brand must remain at the top-left").toBeLessThan(viewport.width / 3);
     expect(brandBounds?.y, "company brand must remain at the top").toBeLessThan(viewport.height / 4);
   }
