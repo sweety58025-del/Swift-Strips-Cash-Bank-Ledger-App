@@ -48,6 +48,24 @@ test.beforeEach(async ({ page }) => {
   await page.route("**/api/dashboard/summary", (route) => setJson(route, 200, resetSummary));
 });
 
+test("keeps the sign-in page within the viewport on desktop and mobile", async ({ page }) => {
+  for (const viewport of [
+    { width: 1440, height: 900 },
+    { width: 1024, height: 768 },
+    { width: 768, height: 900 },
+    { width: 375, height: 667 },
+    { width: 375, height: 812 },
+  ]) {
+    await page.setViewportSize(viewport);
+    await openSignIn(page);
+    const dimensions = await page.evaluate(() => ({
+      viewportHeight: window.innerHeight,
+      documentHeight: document.documentElement.scrollHeight,
+    }));
+    expect(dimensions.documentHeight, `vertical overflow at ${viewport.width}x${viewport.height}`).toBeLessThanOrEqual(dimensions.viewportHeight);
+  }
+});
+
 test("shows generic credential errors and no vendor data", async ({ page }) => {
   await page.route("**/api/auth/login", (route) => setJson(route, 401, { error: "Invalid credentials" }));
   await openSignIn(page);
