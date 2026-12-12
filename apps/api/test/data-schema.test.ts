@@ -137,6 +137,21 @@ describe("writes against the migrated vendor schema", () => {
     expect(auditInsert?.[1][2]).not.toContain("123456789012");
   });
 
+  it("creates a vendor with only a name and no bank account", async () => {
+    mockDatabase();
+
+    const response = await request(app).post("/vendors").set("x-test-role", "OWNER").send({
+      name: "Name Only Supplier",
+      idempotencyKey: "00000000-0000-4000-8000-000000000006",
+    });
+
+    expect(response.status).toBe(201);
+    expect(response.body.maskedAccountNo).toBeNull();
+    const vendorInsert = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "Vendor"'));
+    expect(vendorInsert?.[1]).toEqual([expect.any(String), "Name Only Supplier", null, null, null, null, null]);
+    expect(clientQuery.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "VendorBankAccount"'))).toBe(false);
+  });
+
   it("creates transfer and receipt legs atomically as one exchange", async () => {
     mockDatabase();
 

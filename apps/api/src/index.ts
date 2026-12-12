@@ -630,55 +630,61 @@ app.get("/bank-accounts", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_req, 
 
 app.post("/vendors", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   const parsed = z.object({
-    name: z.string().trim().min(2),
-    phone: z.string().trim().min(10).max(20).regex(/^\+?[0-9\s()-]+$/),
-    bankHolder: z.string().trim().min(2),
-    bankName: z.string().trim().min(2),
-    accountNo: z.string().trim().regex(/^[0-9]{9,18}$/),
-    ifsc: z.string().trim().transform((value) => value.toUpperCase()).pipe(z.string().regex(/^[A-Z]{4}0[A-Z0-9]{6}$/)),
+    name: z.string().trim().min(1),
+    phone: z.string().trim().max(20).optional().default("").refine((value) => value === "" || (/^\+?[0-9\s()-]+$/.test(value) && value.replace(/\D/g, "").length >= 10), "Phone must contain at least 10 digits"),
+    bankHolder: z.string().trim().optional().default(""),
+    bankName: z.string().trim().optional().default(""),
+    accountNo: z.string().trim().optional().default("").refine((value) => value === "" || /^[0-9]{9,18}$/.test(value), "Account number must contain 9 to 18 digits"),
+    ifsc: z.string().trim().transform((value) => value.toUpperCase()).optional().default("").refine((value) => value === "" || /^[A-Z]{4}0[A-Z0-9]{6}$/.test(value), "IFSC is invalid"),
     gstinPan: z.string().optional().transform((value) => value?.trim().toUpperCase() ?? ""),
     notes: z.string().optional(),
     idempotencyKey: z.string().uuid(),
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const data = parsed.data;
+  const hasBankDetails = Boolean(data.bankName || data.accountNo || data.ifsc);
+  if (hasBankDetails && (!data.bankName || !data.accountNo || !data.ifsc)) {
+    return res.status(400).json({ error: "Enter bank name, account number and IFSC together, or leave all three blank." });
+  }
   const gstinPattern = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
   const panPattern = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
   const gstin = gstinPattern.test(data.gstinPan) && panPattern.test(data.gstinPan.slice(2, 12)) ? data.gstinPan : null;
   const pan = gstin ? gstin.slice(2, 12) : panPattern.test(data.gstinPan) ? data.gstinPan : null;
   if (data.gstinPan && !gstin && !pan) return res.status(400).json({ error: "GSTIN/PAN is invalid" });
-  const accountHash = hashVendorAccountNo(data.accountNo);
-  const encryptedAccount = encryptVendorAccountNo(data.accountNo);
+  const accountHash = data.accountNo ? hashVendorAccountNo(data.accountNo) : null;
+  const encryptedAccount = data.accountNo ? encryptVendorAccountNo(data.accountNo) : null;
   const existing = await pool.query(
     `SELECT v."id" FROM "Vendor" v
      LEFT JOIN "VendorBankAccount" a ON a."vendorId"=v."id"
-     WHERE v."phone"=$1 OR a."accountNoHash"=$2`,
-    [data.phone, accountHash],
+     WHERE ($1::text IS NOT NULL AND v."phone"=$1)
+        OR ($2::text IS NOT NULL AND a."accountNoHash"=$2)`,
+    [data.phone || null, accountHash],
   );
   if (existing.rowCount) return res.status(409).json({ error: "Duplicate phone or account number" });
 
   const client = await pool.connect();
   const id = `vendor-${randomUUID()}`;
-  const bankAccountId = `vendor-bank-${randomUUID()}`;
   try {
     await client.query("BEGIN");
     await client.query(
       `INSERT INTO "Vendor" ("id","displayName","legalName","phone","gstin","pan","notes","createdAt","updatedAt")
        VALUES ($1,$2,$3,$4,$5,$6,$7,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
-      [id, data.name, data.bankHolder, data.phone, gstin, pan, data.notes ?? null],
+      [id, data.name, data.bankHolder || null, data.phone || null, gstin, pan, data.notes ?? null],
     );
-    await client.query(
-      `INSERT INTO "VendorBankAccount" ("id","vendorId","label","bankName","accountNoEncrypted","accountNoHash","accountNoLast4","ifsc","isDefault","active","createdAt","updatedAt")
-       VALUES ($1,$2,'Primary',$3,$4,$5,$6,$7,true,true,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
-      [bankAccountId, id, data.bankName, encryptedAccount, accountHash, data.accountNo.slice(-4), data.ifsc],
-    );
+    if (hasBankDetails) {
+      await client.query(
+        `INSERT INTO "VendorBankAccount" ("id","vendorId","label","bankName","accountNoEncrypted","accountNoHash","accountNoLast4","ifsc","isDefault","active","createdAt","updatedAt")
+         VALUES ($1,$2,'Primary',$3,$4,$5,$6,$7,true,true,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+        [`vendor-bank-${randomUUID()}`, id, data.bankName, encryptedAccount, accountHash, data.accountNo.slice(-4), data.ifsc],
+      );
+    }
     await client.query(
       `INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","afterJson","ip","timestamp")
        VALUES (gen_random_uuid()::text,$1,'CREATE_VENDOR','Vendor',$2,$3,$4,CURRENT_TIMESTAMP)`,
-      [req.user?.id ?? null, id, JSON.stringify({ name: data.name, phone: data.phone, bankName: data.bankName }), req.ip ?? null],
+      [req.user?.id ?? null, id, JSON.stringify({ name: data.name, phone: data.phone || null, bankName: data.bankName || null }), req.ip ?? null],
     );
     await client.query("COMMIT");
-    res.status(201).json({ id, maskedAccountNo: `••••${data.accountNo.slice(-4)}` });
+    res.status(201).json({ id, maskedAccountNo: data.accountNo ? `••••${data.accountNo.slice(-4)}` : null });
   } catch (error: any) {
     await client.query("ROLLBACK");
     res.status(400).json({ error: error.message });

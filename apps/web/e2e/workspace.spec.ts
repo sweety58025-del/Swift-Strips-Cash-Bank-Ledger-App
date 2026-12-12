@@ -121,6 +121,42 @@ test("submits all entered vendor details to the API", async ({ page }) => {
   });
 });
 
+test("adds a vendor when only the name is provided", async ({ page }) => {
+  let submitted: Record<string, string> | undefined;
+  await page.route("**/api/vendors", async (route) => {
+    if (route.request().method() === "POST") {
+      submitted = route.request().postDataJSON();
+      await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ id: "vendor-3" }) });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: [{
+        id: "vendor-3",
+        name: "Name Only Supplier",
+        phone: null,
+        status: "ACTIVE",
+        accountNoLast4: null,
+        netPaise: "0",
+        statusText: "Settled",
+        pendingDays: 0,
+      }] }),
+    });
+  });
+  await page.goto("/#vendors");
+  await page.getByRole("button", { name: "Add vendor" }).click();
+  await page.getByLabel("Vendor name").fill("Name Only Supplier");
+  for (const label of ["Phone", "Account holder", "Bank name", "Account number", "IFSC", "GSTIN / PAN"]) {
+    await expect(page.getByLabel(label)).not.toHaveAttribute("required");
+  }
+  await page.getByRole("button", { name: "Save vendor" }).click();
+
+  await expect(page.getByRole("status")).toHaveText("Vendor added.");
+  await expect(page.getByRole("row").filter({ hasText: "Name Only Supplier" })).toContainText("Not provided");
+  expect(submitted).toMatchObject({ name: "Name Only Supplier" });
+});
+
 test("explains when exchange dropdown data is missing from the connected database", async ({ page }) => {
   await page.unroute("**/api/vendors");
   await page.route("**/api/vendors", (route) => route.fulfill({
