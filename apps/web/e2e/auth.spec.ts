@@ -61,18 +61,31 @@ test("keeps the sign-in page within the viewport on desktop and mobile", async (
     const dimensions = await page.evaluate(() => ({
       viewportHeight: window.innerHeight,
       documentHeight: document.documentElement.scrollHeight,
+      content: [...document.querySelectorAll(".auth-card,.auth-form-content,.auth-brand-content,.auth-brand-message,.auth-trust-list,.auth-preview-card,.auth-brand-foot,.auth-form-footer")]
+        .map((element) => {
+          const { top, bottom, height } = element.getBoundingClientRect();
+          return { name: element.className, top, bottom, visible: height > 0 && getComputedStyle(element).visibility !== "hidden" };
+        }),
     }));
+    await expect(page.locator(".auth-shell")).toHaveClass(/auth-fit-viewport/);
     expect(dimensions.documentHeight, `vertical overflow at ${viewport.width}x${viewport.height}`).toBeLessThanOrEqual(dimensions.viewportHeight);
+    expect(
+      dimensions.content.filter((element) => element.visible).every((element) => element.top >= 0 && element.bottom <= dimensions.viewportHeight),
+      `auth content is clipped at ${viewport.width}x${viewport.height}`,
+    ).toBe(true);
   }
 });
 
 test("shows generic credential errors and no vendor data", async ({ page }) => {
   await page.route("**/api/auth/login", (route) => setJson(route, 401, { error: "Invalid credentials" }));
   await openSignIn(page);
+  await expect(page.locator(".auth-shell")).toHaveClass(/auth-fit-viewport/);
   await expect(page.getByText("A K Metal Works")).toHaveCount(0);
   await expect(page.getByText("BAHETI RECYCLING INDUSTRIES LIMITED")).toHaveCount(0);
   await submitCredentials(page);
   await expect(page.getByRole("alert")).toContainText("Email or password is incorrect.");
+  await page.getByRole("button", { name: "Forgot password?" }).click();
+  await expect(page.locator(".auth-shell")).not.toHaveClass(/auth-fit-viewport/);
 });
 
 test("verifies and auto-submits a pasted six-digit code", async ({ page, context }) => {

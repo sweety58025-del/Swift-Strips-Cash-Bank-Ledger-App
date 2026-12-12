@@ -272,11 +272,11 @@
   .auth-form-panel,.auth-form-content { display:block;min-height:auto;padding:0; }
   .auth-recovery-code { background:#fff;color:#111; }
 }
-.auth-shell { height:100vh;height:100dvh;grid-template-rows:minmax(0,1fr); }
-.auth-brand-panel,.auth-form-panel,.auth-form-content { min-height:0; }
+.auth-fit-viewport { height:100vh;height:100dvh;grid-template-rows:minmax(0,1fr); }
+.auth-fit-viewport .auth-brand-panel,.auth-fit-viewport .auth-form-panel,.auth-fit-viewport .auth-form-content { min-height:0; }
 @media (max-width:767px) {
-  .auth-shell { height:auto;min-height:100vh;min-height:100dvh; }
+  .auth-fit-viewport { height:auto;min-height:100vh;min-height:100dvh; }
 }
 @media print {
-  .auth-shell { height:auto;grid-template-rows:auto; }
+  .auth-fit-viewport { height:auto;grid-template-rows:auto; }
 }

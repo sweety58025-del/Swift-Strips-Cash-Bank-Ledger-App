@@ -280,7 +280,7 @@ export default function AuthRouter({
   const changeTheme = (nextTheme: ThemePreference) => setTheme(nextTheme);
 
   return (
-    <AuthLayout theme={theme} onThemeChange={changeTheme}>
+    <AuthLayout theme={theme} onThemeChange={changeTheme} fitViewport={view === "login"}>
       {(sessionExpired || initialNetworkError) && (
         <div className="auth-alert" role="alert">
           <AlertCircle size={16} />

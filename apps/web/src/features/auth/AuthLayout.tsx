@@ -122,13 +122,15 @@ export default function AuthLayout({
   children,
   theme,
   onThemeChange,
+  fitViewport = false,
 }: {
   children: ReactNode;
   theme: ThemePreference;
   onThemeChange: (theme: ThemePreference) => void;
+  fitViewport?: boolean;
 }) {
   return (
-    <main className="auth-shell">
+    <main className={`auth-shell${fitViewport ? " auth-fit-viewport" : ""}`}>
       <BrandPanel />
       <section className="auth-form-panel">
         <header className="auth-mobile-brand">
