@@ -74,7 +74,7 @@ function BrandPanel() {
       <div className="auth-brand-content">
         <a className="auth-brand-lockup" href="/" aria-label="Swift Strips India home">
           <BrandMark />
-          <span><strong>Swift Strips India</strong><small>Cash Ledger</small></span>
+          <span><strong>Swift Strips India</strong><small>Private Limited · Cash Ledger</small></span>
         </a>
         <div className="auth-brand-message">
           <p className="auth-brand-kicker">FINANCE WORKSPACE</p>
@@ -136,7 +136,7 @@ export default function AuthLayout({
         <header className="auth-mobile-brand">
           <a className="auth-brand-lockup" href="/" aria-label="Swift Strips India home">
             <BrandMark small />
-            <span><strong>Swift Strips India</strong><small>Cash Ledger</small></span>
+            <span><strong>Swift Strips India</strong><small>Private Limited · Cash Ledger</small></span>
           </a>
         </header>
         <div className="auth-form-topbar">

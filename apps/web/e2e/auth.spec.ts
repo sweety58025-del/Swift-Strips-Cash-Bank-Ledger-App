@@ -81,15 +81,20 @@ test("keeps the sign-in page within the viewport on desktop and mobile", async (
         const { width, height } = element.getBoundingClientRect();
         return width > 0 && height > 0 && getComputedStyle(element).visibility !== "hidden";
       }).length,
+      visibleBrandText: [...document.querySelectorAll(".auth-brand-lockup")].find((element) => {
+        const { width, height } = element.getBoundingClientRect();
+        return width > 0 && height > 0 && getComputedStyle(element).visibility !== "hidden";
+      })?.innerText?.replace(/\s+/g, " ").trim(),
       visibleLogoCount: [...document.querySelectorAll(".auth-brand-mark")].filter((element) => {
         const { width, height } = element.getBoundingClientRect();
         return width > 0 && height > 0 && getComputedStyle(element).visibility !== "hidden";
       }).length,
-      hasFullLegalName: document.body.innerText.includes("Swift Strips India Private Limited"),
+      legalNameCount: document.body.innerText.match(/Swift Strips India\s+Private Limited/g)?.length ?? 0,
     }));
     expect(dimensions.visibleBrandCount, "only one company title should be visible").toBe(1);
     expect(dimensions.visibleLogoCount, "only one company logo should be visible").toBe(1);
-    expect(dimensions.hasFullLegalName, "remove the full legal name from visible login copy").toBe(false);
+    expect(dimensions.visibleBrandText).toBe("Swift Strips India Private Limited · Cash Ledger");
+    expect(dimensions.legalNameCount, "show the legal company name only in the top-left title").toBe(1);
     expect(dimensions.documentWidth, `horizontal overflow at ${viewport.width}x${viewport.height}`).toBeLessThanOrEqual(dimensions.viewportWidth);
     expect(
       dimensions.content.filter((element) => element.visible).every((element) =>
