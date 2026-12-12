@@ -280,7 +280,7 @@ export default function AuthRouter({
   const changeTheme = (nextTheme: ThemePreference) => setTheme(nextTheme);
 
   return (
-    <AuthLayout theme={theme} onThemeChange={changeTheme} fitViewport={view === "login"}>
+    <AuthLayout theme={theme} onThemeChange={changeTheme}>
       {(sessionExpired || initialNetworkError) && (
         <div className="auth-alert" role="alert">
           <AlertCircle size={16} />
@@ -291,9 +291,8 @@ export default function AuthRouter({
 
       {view === "login" && (
         <section className="auth-card" aria-labelledby="auth-heading">
-          <div className="auth-form-logo" aria-hidden="true"><img src="/swift_logo.png" alt="" /></div>
           <h1 id="auth-heading">Welcome back</h1>
-          <p className="auth-card-subtitle">Sign in to the Swift Strips India Private Limited finance workspace.</p>
+          <p className="auth-card-subtitle">Sign in to your finance workspace.</p>
           {error && <div className="auth-alert" role="alert" aria-live="polite"><AlertCircle size={16} /><span>{error}</span>{retryable && <button className="auth-link" type="button" onClick={() => loginForm.current?.requestSubmit()}>Retry</button>}</div>}
           <form className={`auth-form ${loginShake ? "shake" : ""}`} ref={loginForm} onSubmit={submitLogin}>
             <Field id="login-email" label="Work email"><input id="login-email" type="email" name="email" inputMode="email" autoComplete="username" autoFocus required value={email} onChange={(event) => { setEmail(event.target.value);sessionStorage.setItem("swift-ledger-last-email", event.target.value); }} placeholder="you@swiftstrips.in" /></Field>

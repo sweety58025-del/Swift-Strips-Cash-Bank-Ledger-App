@@ -50,42 +50,67 @@ test.beforeEach(async ({ page }) => {
 
 test("keeps the sign-in page within the viewport on desktop and mobile", async ({ page }) => {
   for (const viewport of [
-    { width: 1440, height: 900 },
-    { width: 1024, height: 768 },
-    { width: 768, height: 900 },
+    { width: 320, height: 568 },
+    { width: 360, height: 640 },
     { width: 375, height: 667 },
-    { width: 375, height: 812 },
+    { width: 390, height: 844 },
+    { width: 430, height: 932 },
+    { width: 667, height: 375 },
+    { width: 844, height: 390 },
+    { width: 768, height: 600 },
+    { width: 768, height: 900 },
+    { width: 1024, height: 600 },
+    { width: 1024, height: 768 },
+    { width: 1280, height: 720 },
+    { width: 1440, height: 900 },
+    { width: 1920, height: 1080 },
   ]) {
     await page.setViewportSize(viewport);
     await openSignIn(page);
     const dimensions = await page.evaluate(() => ({
       viewportHeight: window.innerHeight,
+      viewportWidth: window.innerWidth,
       documentHeight: document.documentElement.scrollHeight,
-      content: [...document.querySelectorAll(".auth-card,.auth-form-content,.auth-brand-content,.auth-brand-message,.auth-trust-list,.auth-preview-card,.auth-brand-foot,.auth-form-footer")]
+      documentWidth: document.documentElement.scrollWidth,
+      content: [...document.querySelectorAll(".auth-card,.auth-form-content,.auth-form-topbar,.auth-form-footer,.auth-brand-lockup,.auth-brand-mark")]
         .map((element) => {
-          const { top, bottom, height } = element.getBoundingClientRect();
-          return { name: element.className, top, bottom, visible: height > 0 && getComputedStyle(element).visibility !== "hidden" };
+          const { top, bottom, left, right, height, width } = element.getBoundingClientRect();
+          return { name: element.className, top, bottom, left, right, visible: height > 0 && width > 0 && getComputedStyle(element).visibility !== "hidden" };
         }),
     }));
-    await expect(page.locator(".auth-shell")).toHaveClass(/auth-fit-viewport/);
-    expect(dimensions.documentHeight, `vertical overflow at ${viewport.width}x${viewport.height}`).toBeLessThanOrEqual(dimensions.viewportHeight);
+    await expect(page.locator(".auth-brand-mark")).toHaveCount(1);
+    await expect(page.locator(".auth-brand-lockup strong")).toHaveText("Swift Strips India Private Limited");
+    await expect(page.getByText("Swift Strips India Private Limited", { exact: true })).toHaveCount(1);
+    await expect(page.locator(".auth-brand-panel,.auth-brand-message,.auth-trust-list,.auth-preview-card")).toHaveCount(0);
+    expect(dimensions.documentWidth, `horizontal overflow at ${viewport.width}x${viewport.height}`).toBeLessThanOrEqual(dimensions.viewportWidth);
     expect(
-      dimensions.content.filter((element) => element.visible).every((element) => element.top >= 0 && element.bottom <= dimensions.viewportHeight),
+      dimensions.content.filter((element) => element.visible).every((element) =>
+        element.top >= 0 && element.bottom <= (viewport.height >= 568 ? dimensions.viewportHeight : dimensions.documentHeight)
+        && element.left >= 0 && element.right <= dimensions.viewportWidth),
       `auth content is clipped at ${viewport.width}x${viewport.height}`,
     ).toBe(true);
+    if (viewport.height >= 568) {
+      expect(dimensions.documentHeight, `unnecessary vertical overflow at ${viewport.width}x${viewport.height}`).toBeLessThanOrEqual(dimensions.viewportHeight);
+    } else {
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+      const footer = await page.locator(".auth-form-footer").boundingBox();
+      expect(footer?.y, `footer is unreachable at ${viewport.width}x${viewport.height}`).toBeGreaterThanOrEqual(0);
+      expect(footer && footer.y + footer.height, `footer is clipped at ${viewport.width}x${viewport.height}`).toBeLessThanOrEqual(viewport.height);
+    }
+    const brandBounds = await page.locator(".auth-brand-lockup").boundingBox();
+    expect(brandBounds?.x, "company brand must remain at the top-left").toBeLessThan(viewport.width / 3);
+    expect(brandBounds?.y, "company brand must remain at the top").toBeLessThan(viewport.height / 4);
   }
 });
 
 test("shows generic credential errors and no vendor data", async ({ page }) => {
   await page.route("**/api/auth/login", (route) => setJson(route, 401, { error: "Invalid credentials" }));
   await openSignIn(page);
-  await expect(page.locator(".auth-shell")).toHaveClass(/auth-fit-viewport/);
   await expect(page.getByText("A K Metal Works")).toHaveCount(0);
   await expect(page.getByText("BAHETI RECYCLING INDUSTRIES LIMITED")).toHaveCount(0);
   await submitCredentials(page);
   await expect(page.getByRole("alert")).toContainText("Email or password is incorrect.");
   await page.getByRole("button", { name: "Forgot password?" }).click();
-  await expect(page.locator(".auth-shell")).not.toHaveClass(/auth-fit-viewport/);
 });
 
 test("verifies and auto-submits a pasted six-digit code", async ({ page, context }) => {
