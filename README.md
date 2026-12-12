@@ -55,6 +55,17 @@ cd apps/api && npm run build
 cd apps/web && npm run build
 ```
 
+## Importing vendor data
+
+The initial deployment intentionally starts without demo vendors. To populate an empty vendor list, import the approved vendor workbook after verifying its contents:
+
+```bash
+npm run db:import:vendors -w apps/api -- --file /path/to/vendor-master.xlsx --dry-run
+npm run db:import:vendors -w apps/api -- --file /path/to/vendor-master.xlsx
+```
+
+The workbook must contain a `Procure_Company_List` sheet with these headers: `Ledger Name`, `GSTIN`, `PAN / Income Tax No.`, `Mailing Name`, `Address`, `State`, `Pincode`, `Country`, `Place of Supply`, `Bank Name`, `Account Number`, and `IFSC Code`. Run the dry run first and resolve all reported rejects before importing. Account numbers are encrypted when stored; keep the source workbook private and do not run the demo seed against production.
+
 ## Authentication operations
 
 New users are required to configure an authenticator app on first sign-in. The setup flow displays ten one-time recovery codes; only keyed hashes are stored. Failed password, TOTP, and recovery-code attempts are rate-limited per account and source address, with a 15-minute lock after five failures.

@@ -384,7 +384,26 @@ app.get("/auth/me", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) =>
   res.json(result.rows[0]);
 });
 
-app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_req, res) => {
+function isValidDateInput(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
+  const from = req.query.from;
+  const to = req.query.to;
+  const hasDateRange = from !== undefined || to !== undefined;
+  let fromDate: string | null = null;
+  let toDate: string | null = null;
+  if (hasDateRange) {
+    if (!isValidDateInput(from) || !isValidDateInput(to) || from > to) {
+      return res.status(400).json({ error: "Provide a valid start and end date." });
+    }
+    fromDate = from;
+    toDate = to;
+  }
+  const dateParams: [string | null, string | null] = [fromDate, toDate];
   const vendorResult = await pool.query(`
     SELECT v."id",v."displayName" AS name,
       COALESCE((SELECT SUM(r."amountPaise") FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
@@ -451,24 +470,43 @@ app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_r
   const recentExchanges = (await pool.query(`
     SELECT "id","date","vendorId","vendorName","type","amountPaise","state","reference" FROM (
       SELECT t."id",t."date",v."id" AS "vendorId",v."displayName" AS "vendorName",'Transfer' AS "type",t."amountPaise",t."state"::text AS "state",t."utr" AS "reference"
-      FROM "BankTransfer" t JOIN "Vendor" v ON v."id"=t."vendorId" WHERE t."isReversal"=false
+      FROM "BankTransfer" t JOIN "Vendor" v ON v."id"=t."vendorId"
+      WHERE t."isReversal"=false
+        AND ($1::date IS NULL OR t."date">=$1::date)
+        AND ($2::date IS NULL OR t."date"<$2::date+INTERVAL '1 day')
       UNION ALL
       SELECT r."id",r."date",v."id" AS "vendorId",v."displayName" AS "vendorName",'Receipt' AS "type",r."amountPaise",r."state"::text AS "state",r."receivedBy" AS "reference"
-      FROM "CashReceipt" r JOIN "Vendor" v ON v."id"=r."vendorId" WHERE r."isReversal"=false
+      FROM "CashReceipt" r JOIN "Vendor" v ON v."id"=r."vendorId"
+      WHERE r."isReversal"=false
+        AND ($1::date IS NULL OR r."date">=$1::date)
+        AND ($2::date IS NULL OR r."date"<$2::date+INTERVAL '1 day')
     ) entries ORDER BY "date" DESC LIMIT 8
-  `)).rows.map((row) => ({ ...row, amountPaise: BigInt(row.amountPaise).toString() }));
+  `, dateParams)).rows.map((row) => ({ ...row, amountPaise: BigInt(row.amountPaise).toString() }));
   const receiptTotal = BigInt((await pool.query(`SELECT COALESCE(SUM("amountPaise"),0) AS total FROM "CashReceipt" WHERE "state"!='REVERSED' AND "isReversal"=false`)).rows[0].total);
   const distributionTotal = BigInt((await pool.query(`SELECT COALESCE(SUM("amountPaise"),0) AS total FROM "CashDistribution"`)).rows[0].total);
   const vendorsOweUs = positions.reduce((sum, item) => sum + (BigInt(item.netPaise) < 0n ? BigInt(item.netPaise) * -1n : 0n), 0n);
   const weOweVendors = positions.reduce((sum, item) => sum + (BigInt(item.netPaise) > 0n ? BigInt(item.netPaise) : 0n), 0n);
-  const count = BigInt((await pool.query(`SELECT (SELECT COUNT(*) FROM "BankTransfer" WHERE "isReversal"=false) + (SELECT COUNT(*) FROM "CashReceipt" WHERE "isReversal"=false) AS count`)).rows[0].count);
+  const count = BigInt((await pool.query(`
+    SELECT
+      (SELECT COUNT(*) FROM "BankTransfer" WHERE "isReversal"=false
+        AND ($1::date IS NULL OR "date">=$1::date)
+        AND ($2::date IS NULL OR "date"<$2::date+INTERVAL '1 day'))
+      + (SELECT COUNT(*) FROM "CashReceipt" WHERE "isReversal"=false
+        AND ($1::date IS NULL OR "date">=$1::date)
+        AND ($2::date IS NULL OR "date"<$2::date+INTERVAL '1 day')) AS count
+  `, dateParams)).rows[0].count);
   const undistributed = BigInt((await pool.query(`SELECT COALESCE(COUNT(*),0) AS count FROM "CashReceipt" r WHERE r."state"!='FULLY_DISTRIBUTED' AND r."state"!='REVERSED' AND r."amountPaise" > COALESCE((SELECT SUM(d."amountPaise") FROM "CashDistribution" d WHERE d."receiptId"=r."id"),0)`)).rows[0].count);
   const openApprovals = BigInt((await pool.query(`SELECT COALESCE(COUNT(*),0) AS count FROM "Reversal" WHERE "state"='REQUESTED'`)).rows[0].count);
   const disputed = BigInt((await pool.query(`SELECT COALESCE(COUNT(*),0) AS count FROM "Vendor" WHERE "status"='DISPUTED'`)).rows[0].count);
   const missingProofs = BigInt((await pool.query(`SELECT COUNT(*) AS count FROM "BankTransfer" WHERE "isReversal"=false AND "state"!='REVERSED' AND "amountPaise">1000000 AND "proofUrl" IS NULL`)).rows[0].count);
   const backdatedEntries = BigInt((await pool.query(`SELECT (SELECT COUNT(*) FROM "BankTransfer" WHERE "date"::date < CURRENT_DATE AND "isReversal"=false) + (SELECT COUNT(*) FROM "CashReceipt" WHERE "date"::date < CURRENT_DATE AND "isReversal"=false) AS count`)).rows[0].count);
   const dayNotClosed = BigInt((await pool.query(`SELECT CASE WHEN EXISTS(SELECT 1 FROM "DayClose" WHERE "date"::date=CURRENT_DATE AND "status"='APPROVED') THEN 0 ELSE 1 END AS count`)).rows[0].count);
-  const activity = (await pool.query(`SELECT "id","action","entity","entityId","timestamp" FROM "AuditLog" ORDER BY "timestamp" DESC LIMIT 8`)).rows;
+  const activity = (await pool.query(`
+    SELECT "id","action","entity","entityId","timestamp" FROM "AuditLog"
+    WHERE ($1::date IS NULL OR "timestamp">=$1::date)
+      AND ($2::date IS NULL OR "timestamp"<$2::date+INTERVAL '1 day')
+    ORDER BY "timestamp" DESC LIMIT 8
+  `, dateParams)).rows;
   const oldestPendingDays = positions.reduce((oldest, vendor) => Math.max(oldest, vendor.pendingDays), 0);
   res.json({
     asOf: new Date().toISOString(),

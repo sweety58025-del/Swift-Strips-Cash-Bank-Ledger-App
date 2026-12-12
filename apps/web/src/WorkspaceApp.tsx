@@ -29,9 +29,30 @@ type Summary = {
 };
 
 type Vendor = { id: string; name: string; phone: string; status: string; accountNoLast4: string; netPaise: string; statusText: string; pendingDays?: number };
+type DateFilter = { from: string; to: string; label: string };
 
 const indian = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 });
 const rupees = (paise: string) => indian.format(Number(paise) / 100);
+
+function dateInputValue(date: Date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function getDateFilter(label: "This month" | "Last month" | "Last 90 days", today = new Date()): DateFilter {
+  const end = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  if (label === "This month") return { from: dateInputValue(new Date(end.getFullYear(), end.getMonth(), 1)), to: dateInputValue(end), label };
+  if (label === "Last month") return {
+    from: dateInputValue(new Date(end.getFullYear(), end.getMonth() - 1, 1)),
+    to: dateInputValue(new Date(end.getFullYear(), end.getMonth(), 0)),
+    label,
+  };
+  const from = new Date(end);
+  from.setDate(from.getDate() - 89);
+  return { from: dateInputValue(from), to: dateInputValue(end), label };
+}
 
 async function api(path: string, options?: RequestInit) {
   const response = await fetch(path, { ...options, cache: "no-store", headers: { "Content-Type": "application/json", ...options?.headers }, credentials: "include" });
@@ -45,12 +66,41 @@ async function api(path: string, options?: RequestInit) {
   return response.json();
 }
 
+function DateRangeControl({ value, onChange }: { value: DateFilter; onChange: (value: DateFilter) => void }) {
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState({ from: value.from, to: value.to });
+  const presets = ["This month", "Last month", "Last 90 days"] as const;
+  const canApply = Boolean(draft.from && draft.to && draft.from <= draft.to);
+
+  function toggle() {
+    setDraft({ from: value.from, to: value.to });
+    setOpen((current) => !current);
+  }
+
+  return (
+    <div className="date-range-control">
+      <button className="secondary-button date-range-button" type="button" aria-expanded={open} onClick={toggle}>
+        <CalendarDays size={16} /><span>{value.label}</span><ChevronDown size={14} />
+      </button>
+      {open && <section className="date-range-popover" role="dialog" aria-label="Filter dashboard activity by date">
+        <strong>Activity period</strong>
+        <div className="date-range-presets">{presets.map((preset) => <button type="button" key={preset} onClick={() => { onChange(getDateFilter(preset)); setOpen(false); }}>{preset}</button>)}</div>
+        <div className="date-range-fields">
+          <label>From<input type="date" value={draft.from} max={draft.to || undefined} onChange={(event) => setDraft((current) => ({ ...current, from: event.target.value }))} /></label>
+          <label>To<input type="date" value={draft.to} min={draft.from || undefined} onChange={(event) => setDraft((current) => ({ ...current, to: event.target.value }))} /></label>
+        </div>
+        <button className="primary-button" type="button" disabled={!canApply} onClick={() => { onChange({ ...draft, label: "Custom range" }); setOpen(false); }}>Apply dates</button>
+      </section>}
+    </div>
+  );
+}
+
 function PanelTitle({ eyebrow, title, action, href }: { eyebrow: string; title: string; action?: string; href?: string }) {
   return <div className="panel-heading"><div><p className="eyebrow">{eyebrow}</p><h2>{title}</h2></div>{action && (href ? <a className="text-button" href={href}>{action} <ArrowUpRight size={14} /></a> : <button className="text-button">{action}<ChevronDown size={14} /></button>)}</div>;
 }
 
-function EmptyState({ title, detail, action, href }: { title: string; detail: string; action?: string; href?: string }) {
-  return <div className="empty-state-block"><span><FileText size={18} /></span><strong>{title}</strong><p>{detail}</p>{action && href && <a className="text-button" href={href}>{action} <ArrowUpRight size={14} /></a>}</div>;
+function EmptyState({ title, detail, action, href, onAction }: { title: string; detail: string; action?: string; href?: string; onAction?: () => void }) {
+  return <div className="empty-state-block"><span><FileText size={18} /></span><strong>{title}</strong><p>{detail}</p>{action && href && <a className="text-button" href={href}>{action} <ArrowUpRight size={14} /></a>}{action && !href && onAction && <button className="text-button" type="button" onClick={onAction}>{action} <ArrowUpRight size={14} /></button>}</div>;
 }
 
 function relativeTime(timestamp: string) {
@@ -62,7 +112,7 @@ function relativeTime(timestamp: string) {
   return `${Math.floor(hours / 24)}d ago`;
 }
 
-function Dashboard() {
+function Dashboard({ dateFilter, onDateFilterChange }: { dateFilter: DateFilter; onDateFilterChange: (value: DateFilter) => void }) {
   const [summary, setSummary] = useState<Summary>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -70,11 +120,14 @@ function Dashboard() {
   const [showAllVendors, setShowAllVendors] = useState(false);
 
   useEffect(() => {
-    api("/api/dashboard/summary")
-      .then(setSummary)
-      .catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load dashboard"))
-      .finally(() => setLoading(false));
-  }, []);
+    let active = true;
+    const query = new URLSearchParams({ from: dateFilter.from, to: dateFilter.to });
+    api(`/api/dashboard/summary?${query}`)
+      .then((data) => { if (active) { setSummary(data); setError(""); } })
+      .catch((caught) => { if (active) setError(caught instanceof Error ? caught.message : "Unable to load dashboard"); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [dateFilter.from, dateFilter.to]);
 
   if (loading) return <main><div className="kpi-grid"><div className="skeleton-card" /><div className="skeleton-card" /><div className="skeleton-card" /></div></main>;
   if (error) return <main><section className="panel error-state" role="alert"><p className="eyebrow">Dashboard unavailable</p><h2>Could not load ledger totals</h2><p>{error}</p><button className="secondary-button" onClick={() => window.location.reload()}>Try again</button></section></main>;
@@ -110,8 +163,8 @@ function Dashboard() {
   return (
     <main className="workspace-main dashboard-page">
       <header className="page-heading dashboard-heading">
-        <div><h1>Dashboard</h1><p>{new Intl.DateTimeFormat("en-IN", { dateStyle: "full" }).format(new Date(summary.asOf))} · Live ledger position</p></div>
-        <div className="page-actions"><button className="secondary-button" type="button"><CalendarDays size={16} /> This month <ChevronDown size={14} /></button><button className="secondary-button" type="button" onClick={() => window.print()}><FileText size={16} /> Export</button></div>
+        <div className="dashboard-heading-copy"><p className="dashboard-company-name">Swift Strips India Private Limited</p><h1>Ledger overview</h1><p>{new Intl.DateTimeFormat("en-IN", { dateStyle: "full" }).format(new Date(summary.asOf))} · Live balances · Activity: {dateFilter.label}</p></div>
+        <div className="page-actions"><DateRangeControl value={dateFilter} onChange={onDateFilterChange} /><button className="secondary-button" type="button" onClick={() => window.print()}><FileText size={16} /> Export</button></div>
       </header>
 
       <section className="position-bar">
@@ -136,7 +189,7 @@ function Dashboard() {
             <div><p className="eyebrow">Ledgers</p><h2>Vendor balances</h2></div>
             <div className="panel-actions"><label className="inline-search"><Search size={15} /><input value={vendorSearch} onChange={(event) => setVendorSearch(event.target.value)} placeholder="Search vendors" /></label><button className="text-button" onClick={() => setShowAllVendors((current) => !current)}>{showAllVendors ? "Top 10" : "All"}</button></div>
           </div>
-          {!vendorsToShow.length ? <EmptyState title="No vendor balances" detail="Add vendors and record transfers or cash receipts to see their positions." action="Go to vendors" href="#vendors" /> : (
+          {!vendorsToShow.length ? <EmptyState title="No vendor records in this ledger" detail="Add a vendor or ask your administrator to import the vendor master to see balances here." action="Add a vendor" href="#vendors" /> : (
             <div className="diverging-list">
               {vendorsToShow.map((vendor) => {
                 const net = BigInt(vendor.netPaise);
@@ -272,7 +325,7 @@ function Vendors() {
 
   return (
     <main className="workspace-main">
-      <header className="page-heading"><div><p className="eyebrow">Counterparties</p><h1>Vendors</h1><p>Vendor balances and account records</p></div><button className="primary-button" onClick={() => setAddOpen((open) => !open)}><Plus size={17} /> Add vendor</button></header>
+      <header className="page-heading"><div><p className="eyebrow">Vendor master</p><h1>Vendors</h1><p>{loading ? "Loading connected ledger…" : `${vendors.length} vendor records · balances from posted entries`}</p></div><button className="primary-button" onClick={() => setAddOpen((open) => !open)}><Plus size={17} /> Add vendor</button></header>
       {error && <div className="inline-error" role="alert">{error}<button onClick={() => void loadVendors()}>Retry</button></div>}
       {success && <div className="inline-success" role="status">{success}</div>}
       {addOpen && <section className="panel add-vendor-panel"><div className="panel-heading"><h2>Add vendor</h2><button className="icon-button" aria-label="Close form" onClick={() => setAddOpen(false)}><X size={18} /></button></div><form className="vendor-create-form" onSubmit={createVendor}>{([
@@ -280,7 +333,7 @@ function Vendors() {
       ] as const).map(([field, label]) => <label key={field}>{label}<input required value={vendorForm[field]} onChange={(event) => setVendorForm({ ...vendorForm, [field]: event.target.value })} /></label>)}<button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Save vendor"}</button></form></section>}
       <section className="panel vendor-list-panel">
         <div className="list-toolbar"><label className="inline-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search name or phone" /></label><div className="filter-chips">{["All vendors", "Owes us", "We owe", "Disputed", "Settled"].map((item) => <button className={filter === item ? "selected" : ""} onClick={() => setFilter(item)} key={item}>{item}</button>)}</div><div className="view-toggle"><button className={view === "table" ? "selected" : ""} onClick={() => setView("table")} aria-label="Table view"><FileText size={16} /></button><button className={view === "grid" ? "selected" : ""} onClick={() => setView("grid")} aria-label="Grid view"><LayoutDashboard size={16} /></button></div></div>
-        {loading ? <div className="list-skeleton"><div /><div /><div /></div> : !visible.length ? <EmptyState title={query || filter !== "All vendors" ? "No vendors match these filters" : "No vendors yet"} detail={query || filter !== "All vendors" ? "Clear the search or choose another balance filter." : "Create the first vendor record to start tracking exchanges."} action={query || filter !== "All vendors" ? undefined : "Add vendor"} href={query || filter !== "All vendors" ? undefined : "#vendors"} /> : view === "grid" ? (
+        {loading ? <div className="list-skeleton"><div /><div /><div /></div> : !visible.length ? <EmptyState title={query || filter !== "All vendors" ? "No vendors match these filters" : "No vendor records in this ledger"} detail={query || filter !== "All vendors" ? "Clear the search or choose another balance filter." : "The connected ledger currently contains no vendor rows. Add a vendor or ask your administrator to import the vendor master."} action={query || filter !== "All vendors" ? undefined : "Add first vendor"} onAction={() => setAddOpen(true)} /> : view === "grid" ? (
           <div className="vendor-grid">{visible.map((vendor) => <VendorCard vendor={vendor} key={vendor.id} />)}</div>
         ) : (
           <div className="vendor-table-wrap"><table className="data-table"><thead><tr><th>Vendor</th><th>Balance</th><th>Oldest pending</th><th>Bank account</th><th>Status</th><th /></tr></thead><tbody>{visible.map((vendor) => <tr key={vendor.id} onClick={() => location.hash = `vendor/${vendor.id}`}><td><span className="vendor-avatar">{vendor.name.slice(0, 2).toUpperCase()}</span><strong>{vendor.name}</strong><small>{vendor.phone}</small></td><td><StatusText label={vendor.statusText} net={vendor.netPaise} /></td><td>{vendor.pendingDays ? `${vendor.pendingDays} days` : "—"}</td><td>•••• {vendor.accountNoLast4}</td><td><span className={`status-chip ${vendor.status.toLowerCase()}`}>{vendor.status.toLowerCase()}</span></td><td><MoreHorizontal size={17} /></td></tr>)}</tbody><tfoot><tr><td>{visible.length} vendors</td><td colSpan={5}>Balances are computed from posted ledger entries.</td></tr></tfoot></table></div>
@@ -478,19 +531,27 @@ function CustodyPage({ cashRegister = false }: { cashRegister?: boolean }) {
   );
 }
 
-function ExchangesPage() {
+function ExchangesPage({ dateFilter, onDateFilterChange }: { dateFilter: DateFilter; onDateFilterChange: (value: DateFilter) => void }) {
   const [entries, setEntries] = useState<Summary["recentExchanges"]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
-  useEffect(() => { api("/api/dashboard/summary").then((data) => setEntries(data.recentExchanges)).catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load exchanges")).finally(() => setLoading(false)); }, []);
+  useEffect(() => {
+    let active = true;
+    const query = new URLSearchParams({ from: dateFilter.from, to: dateFilter.to });
+    api(`/api/dashboard/summary?${query}`)
+      .then((data) => { if (active) { setEntries(data.recentExchanges); setError(""); } })
+      .catch((caught) => { if (active) setError(caught instanceof Error ? caught.message : "Unable to load exchanges"); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [dateFilter.from, dateFilter.to]);
   const filtered = entries.filter((entry) => `${entry.vendorName} ${entry.reference} ${entry.type}`.toLowerCase().includes(query.toLowerCase()));
   return (
     <main className="workspace-main">
       <header className="page-heading"><div><p className="eyebrow">Activity</p><h1>Exchanges</h1><p>Recent bank-transfer and cash-receipt legs</p></div><a className="primary-button" href="#exchange"><Plus size={16} /> New exchange</a></header>
       {error && <div className="inline-error" role="alert">{error}</div>}
-      <section className="panel table-panel"><div className="list-toolbar"><label className="inline-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search vendor, UTR or type" /></label><button className="secondary-button"><CalendarDays size={15} /> Date range</button></div>
-        {loading ? <div className="list-skeleton"><div /><div /><div /></div> : !filtered.length ? <EmptyState title={query ? "No entries match" : "No exchanges recorded"} detail={query ? "Try another search." : "Create a new exchange to record a transfer or cash receipt."} action="New exchange" href="#exchange" /> : <div className="recent-table"><div className="recent-table-head"><span>Date</span><span>Vendor</span><span>Type</span><span>Amount</span><span>Status</span></div>{filtered.map((entry) => <a className="recent-table-row" href={`#vendor/${entry.vendorId}`} key={entry.id}><span>{new Date(entry.date).toLocaleDateString("en-IN")}</span><strong>{entry.vendorName}</strong><span className={`entry-type ${entry.type.toLowerCase()}`}>{entry.type}</span><strong className="amount-cell">{rupees(entry.amountPaise)}</strong><span className="status-pill">{entry.state.replaceAll("_", " ").toLowerCase()}</span></a>)}</div>}
+      <section className="panel table-panel"><div className="list-toolbar"><label className="inline-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search vendor, UTR or type" /></label><DateRangeControl value={dateFilter} onChange={onDateFilterChange} /></div>
+        {loading ? <div className="list-skeleton"><div /><div /><div /></div> : !filtered.length ? <EmptyState title={query ? "No entries match" : `No exchanges for ${dateFilter.label.toLowerCase()}`} detail={query ? "Try another search." : "Choose a wider date range or create a new exchange."} action="New exchange" href="#exchange" /> : <div className="recent-table"><div className="recent-table-head"><span>Date</span><span>Vendor</span><span>Type</span><span>Amount</span><span>Status</span></div>{filtered.map((entry) => <a className="recent-table-row" href={`#vendor/${entry.vendorId}`} key={entry.id}><span>{new Date(entry.date).toLocaleDateString("en-IN")}</span><strong>{entry.vendorName}</strong><span className={`entry-type ${entry.type.toLowerCase()}`}>{entry.type}</span><strong className="amount-cell">{rupees(entry.amountPaise)}</strong><span className="status-pill">{entry.state.replaceAll("_", " ").toLowerCase()}</span></a>)}</div>}
       </section>
     </main>
   );
@@ -520,6 +581,7 @@ function CommandPalette({ onClose }: { onClose: () => void }) {
 
 export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: boolean) => void }) {
   const [route, setRoute] = useState(location.hash.slice(1) || "dashboard");
+  const [dateFilter, setDateFilter] = useState(() => getDateFilter("This month"));
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem("swift-ledger-sidebar-collapsed") === "true");
   const [searchOpen, setSearchOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -611,20 +673,20 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   else if (vendorMatch) content = <VendorLedger id={vendorMatch[1]} />;
   else if (route === "custody") content = <CustodyPage />;
   else if (route === "cash") content = <CustodyPage cashRegister />;
-  else if (route === "exchanges") content = <ExchangesPage />;
+  else if (route === "exchanges") content = <ExchangesPage dateFilter={dateFilter} onDateFilterChange={setDateFilter} />;
   else if (route === "approvals") content = <PendingFeaturePage title="Approvals" eyebrow="Control" detail="Review adjustment, reversal and cash-count requests." />;
   else if (route === "day-close") content = <PendingFeaturePage title="Day close" eyebrow="Control" detail="Reconcile physical cash counts and close the day." />;
   else if (route === "reports") content = <PendingFeaturePage title="Reports" eyebrow="Control" detail="Generate vendor statements and reconciliation reports." />;
   else if (route === "audit") content = <PendingFeaturePage title="Audit log" eyebrow="Control" detail="Review append-only actions recorded in the ledger." />;
   else if (route === "users") content = <PendingFeaturePage title="Users" eyebrow="Admin" detail="Manage finance-team accounts and roles." />;
   else if (route === "settings") content = <PendingFeaturePage title="Settings" eyebrow="Admin" detail="Configure ledger rules, alerts and thresholds." />;
-  else content = <Dashboard />;
+  else content = <Dashboard dateFilter={dateFilter} onDateFilterChange={setDateFilter} />;
 
   return (
     <div className={`app-layout ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
       <aside className="app-sidebar">
-        <a className="workspace-brand" href="#dashboard"><span className="brand-mark">SS</span><span className="workspace-brand-copy"><strong>Swift Strips</strong><small>Cash ledger</small></span></a>
-        <div className="workspace-switch"><span>SS</span><div><strong>Swift Strips India</strong><small>Finance workspace</small></div><ChevronDown size={15} /></div>
+        <a className="workspace-brand" href="#dashboard"><span className="brand-mark">SS</span><span className="workspace-brand-copy"><strong>Swift Strips India</strong><small>Private Limited · Cash ledger</small></span></a>
+        <div className="workspace-switch"><span>SS</span><div><strong>Swift Strips India</strong><small>Private Limited · Finance</small></div><ChevronDown size={15} /></div>
         <nav className="sidebar-nav" aria-label="Workspace navigation">
           {navGroups.map((group) => <section className="nav-group" key={group.title}><span className="nav-group-label">{group.title}</span>{group.items.map((item) => {
             const active = route === item.id || (vendorMatch && item.id === "vendors");
@@ -642,7 +704,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
         <header className="workspace-topbar">
           <div className="topbar-title"><button className="mobile-menu-button" onClick={() => setSidebarCollapsed((current) => !current)} aria-label="Toggle navigation"><Menu size={18} /></button><div><span>{currentPage.eyebrow}</span><strong>{currentPage.title}</strong></div></div>
           <button className="global-search" onClick={() => setSearchOpen(true)}><Search size={16} /><span>Search vendors, UTR, amount…</span><kbd><Command size={11} /> K</kbd></button>
-          <div className="topbar-actions"><button className="date-range-button"><CalendarDays size={16} /><span>{new Intl.DateTimeFormat("en-IN", { month: "short", day: "numeric" }).format(new Date())}</span><ChevronDown size={14} /></button><a className="notification-button" href="#approvals" aria-label="Notifications"><Bell size={18} />{approvalCount > 0 && <i />}</a><a className="primary-button topbar-new" href="#exchange"><Plus size={16} /> New exchange</a></div>
+          <div className="topbar-actions"><DateRangeControl value={dateFilter} onChange={setDateFilter} /><a className="notification-button" href="#approvals" aria-label="Notifications"><Bell size={18} />{approvalCount > 0 && <i />}</a><a className="primary-button topbar-new" href="#exchange"><Plus size={16} /> New exchange</a></div>
         </header>
         {userError && <div className="error-box session-error-banner" role="alert"><span>Could not verify your session: {userError}</span><button className="secondary-button" type="button" onClick={() => void loadUser()}>Retry</button></div>}
         <div className="workspace-content">{content}</div>

@@ -91,7 +91,7 @@ export default function StyleGuide() {
     <main className="styleguide-page">
       <header className="sg-page-header">
         <div>
-          <p className="sg-eyebrow">Swift Cash Ledger · Design system</p>
+          <p className="sg-eyebrow">Swift Strips India Private Limited · Design system</p>
           <h1>Style guide</h1>
           <p>Product-first foundations for a calm, precise finance workspace.</p>
         </div>

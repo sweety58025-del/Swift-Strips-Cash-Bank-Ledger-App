@@ -13,6 +13,18 @@ describe("server role permissions", () => {
     expect(response.status).toBe(200);
   });
 
+  it("accepts valid dashboard date filters and rejects invalid ones", async () => {
+    const filtered = await request(app)
+      .get("/dashboard/summary?from=2026-01-01&to=2026-01-31")
+      .set("x-test-role", "OWNER");
+    const invalid = await request(app)
+      .get("/dashboard/summary?from=2026-02-31&to=2026-03-01")
+      .set("x-test-role", "OWNER");
+
+    expect(filtered.status).toBe(200);
+    expect(invalid.status).toBe(400);
+  });
+
   it("requires a valid transfer and rejects forbidden fields", async () => {
     const response = await request(app).post("/transfers").set("x-test-role", "OWNER").send({ amountPaise: -1 });
     expect(response.status).toBe(400);

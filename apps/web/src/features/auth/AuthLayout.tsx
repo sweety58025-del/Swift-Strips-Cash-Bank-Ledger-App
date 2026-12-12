@@ -68,13 +68,13 @@ function PreviewCard() {
 
 function BrandPanel() {
   return (
-    <aside className="auth-brand-panel" aria-label="Swift Strips Ledger">
+    <aside className="auth-brand-panel" aria-label="Swift Strips India Private Limited Ledger">
       <div className="auth-brand-glow" />
       <div className="auth-brand-grid" />
       <div className="auth-brand-content">
-        <a className="auth-brand-lockup" href="/" aria-label="Swift Strips home">
+        <a className="auth-brand-lockup" href="/" aria-label="Swift Strips India Private Limited home">
           <BrandMark />
-          <span><strong>Swift Strips</strong><small>Cash Ledger</small></span>
+          <span><strong>Swift Strips India</strong><small>Private Limited · Cash Ledger</small></span>
         </a>
         <div className="auth-brand-message">
           <p className="auth-brand-kicker">FINANCE WORKSPACE</p>
@@ -87,7 +87,7 @@ function BrandPanel() {
           <li><span><ClipboardCheck size={17} /></span><div><strong>Full audit trail</strong><small>Every ledger action stays accountable</small></div></li>
         </ul>
         <PreviewCard />
-        <footer className="auth-brand-foot"><span>Swift Strips India Pvt. Ltd.</span><span>© {copyrightYear} Swift Strips</span></footer>
+        <footer className="auth-brand-foot"><span>Swift Strips India Private Limited</span><span>© {copyrightYear} Swift Strips India</span></footer>
       </div>
     </aside>
   );
@@ -132,15 +132,15 @@ export default function AuthLayout({
       <BrandPanel />
       <section className="auth-form-panel">
         <header className="auth-mobile-brand">
-          <a className="auth-brand-lockup" href="/" aria-label="Swift Strips home">
+          <a className="auth-brand-lockup" href="/" aria-label="Swift Strips India Private Limited home">
             <BrandMark small />
-            <span><strong>Swift Strips</strong><small>Cash Ledger</small></span>
+            <span><strong>Swift Strips India</strong><small>Private Limited · Cash Ledger</small></span>
           </a>
         </header>
         <div className="auth-form-topbar">
-          <a className="auth-brand-lockup auth-desktop-brand" href="/" aria-label="Swift Strips home">
+          <a className="auth-brand-lockup auth-desktop-brand" href="/" aria-label="Swift Strips India Private Limited home">
             <BrandMark small />
-            <span><strong>Swift Strips</strong><small>Cash Ledger</small></span>
+            <span><strong>Swift Strips India</strong><small>Private Limited · Cash Ledger</small></span>
           </a>
           <ThemeSelector theme={theme} onThemeChange={onThemeChange} />
         </div>

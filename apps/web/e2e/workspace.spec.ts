@@ -23,7 +23,7 @@ test.beforeEach(async ({ page }) => {
     contentType: "application/json",
     body: JSON.stringify({ id: "user-1", email: "finance@example.test", name: "Finance User", role: "OWNER" }),
   }));
-  await page.route("**/api/dashboard/summary", (route) => route.fulfill({
+  await page.route("**/api/dashboard/summary**", (route) => route.fulfill({
     status: 200,
     contentType: "application/json",
     body: JSON.stringify(summary),
@@ -47,9 +47,44 @@ test.beforeEach(async ({ page }) => {
 test("renders live summary data returned by the API", async ({ page }) => {
   await page.goto("/");
 
-  await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Ledger overview" })).toBeVisible();
+  await expect(page.getByText("Swift Strips India Private Limited").first()).toBeVisible();
   await expect(page.getByText("Example Supplier")).toBeVisible();
   await expect(page.getByText("₹12,345").first()).toBeVisible();
+});
+
+test("applies a custom date range to dashboard activity requests", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Ledger overview" })).toBeVisible();
+
+  await page.locator(".dashboard-heading .date-range-button").click();
+  const dialog = page.getByRole("dialog", { name: "Filter dashboard activity by date" });
+  await dialog.locator('input[type="date"]').nth(0).fill("2026-01-03");
+  await dialog.locator('input[type="date"]').nth(1).fill("2026-02-04");
+
+  const filteredRequest = page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return url.pathname.endsWith("/api/dashboard/summary")
+      && url.searchParams.get("from") === "2026-01-03"
+      && url.searchParams.get("to") === "2026-02-04";
+  });
+  await dialog.getByRole("button", { name: "Apply dates" }).click();
+  await filteredRequest;
+});
+
+test("explains an empty connected vendor list and opens the add form", async ({ page }) => {
+  await page.unroute("**/api/vendors");
+  await page.route("**/api/vendors", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [] }),
+  }));
+  await page.goto("/#vendors");
+
+  await expect(page.getByText("No vendor records in this ledger")).toBeVisible();
+  await expect(page.getByText(/connected ledger currently contains no vendor rows/)).toBeVisible();
+  await page.getByRole("button", { name: "Add first vendor" }).click();
+  await expect(page.getByRole("heading", { name: "Add vendor" })).toBeVisible();
 });
 
 test("dark theme styles data panels and cards across workspace pages", async ({ page }) => {
