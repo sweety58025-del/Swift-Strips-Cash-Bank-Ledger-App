@@ -121,6 +121,31 @@ test("submits all entered vendor details to the API", async ({ page }) => {
   });
 });
 
+test("explains when exchange dropdown data is missing from the connected database", async ({ page }) => {
+  await page.unroute("**/api/vendors");
+  await page.route("**/api/vendors", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [] }),
+  }));
+  await page.route("**/api/bank-accounts", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [] }),
+  }));
+  await page.route("**/api/custody", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [] }),
+  }));
+  await page.goto("/#exchange");
+
+  await expect(page.getByLabel("Vendor")).toContainText("No vendors configured");
+  await expect(page.getByText("Add a vendor or import the approved vendor workbook")).toBeVisible();
+  await expect(page.getByLabel("Company bank account")).toContainText("No company accounts configured");
+  await expect(page.getByText("An Owner must configure a company bank account before exchanges can be recorded.")).toBeVisible();
+});
+
 test("saves the transfer and cash distribution through one exchange request", async ({ page }) => {
   let submitted: Record<string, unknown> | undefined;
   await page.route("**/api/bank-accounts", (route) => route.fulfill({

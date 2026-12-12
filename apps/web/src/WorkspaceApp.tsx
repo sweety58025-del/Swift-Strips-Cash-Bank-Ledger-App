@@ -415,10 +415,28 @@ function ExchangeForm() {
   const [receivedBy, setReceivedBy] = useState("Accounts");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [optionsLoading, setOptionsLoading] = useState(true);
+  const [optionsError, setOptionsError] = useState("");
   useEffect(() => {
-    api("/api/vendors").then((data) => setVendors(data.items)).catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load vendors"));
-    api("/api/bank-accounts").then((data) => setBankAccounts(data.items)).catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load bank accounts"));
-    api("/api/custody").then((data) => setCustodies(data.items)).catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load custody accounts"));
+    let cancelled = false;
+    void Promise.allSettled([
+      api("/api/vendors"),
+      api("/api/bank-accounts"),
+      api("/api/custody"),
+    ]).then(([vendorResult, bankAccountResult, custodyResult]) => {
+      if (cancelled) return;
+      const failures: string[] = [];
+      if (vendorResult.status === "fulfilled") setVendors(vendorResult.value.items);
+      else failures.push("Could not load vendors.");
+      if (bankAccountResult.status === "fulfilled") setBankAccounts(bankAccountResult.value.items);
+      else failures.push("Could not load company bank accounts.");
+      if (custodyResult.status === "fulfilled") setCustodies(custodyResult.value.items);
+      else failures.push("Could not load custody accounts.");
+      setOptionsError(failures.join(" "));
+    }).finally(() => {
+      if (!cancelled) setOptionsLoading(false);
+    });
+    return () => { cancelled = true; };
   }, []);
 
   const receiptPaise = Number(received || 0) * 100;
@@ -481,12 +499,13 @@ function ExchangeForm() {
       <section className="panel exchange-form">
         <div className="stepper"><span className="current"><b>01</b> Transfer</span><i /><span className={received ? "current" : ""}><b>02</b> Cash received</span><i /><span className={splitMatches ? "current" : ""}><b>03</b> Distribution</span></div>
         {error && <div className="inline-error" role="alert">{error}</div>}
+        {optionsError && <div className="inline-error" role="alert">{optionsError}</div>}
         {message && <div className="inline-success" role="status">{message}</div>}
         {cashWarning && <div className="warning-box"><strong>High-cash compliance check</strong><span>Cash receipt at or above ₹20,000. Confirm current Section 269ST rules and thresholds with your CA.</span></div>}
         <form onSubmit={submit}>
           <div className="form-grid">
-            <label>Vendor<select value={vendorId} onChange={(event) => setVendorId(event.target.value)} required><option value="">Select vendor</option>{vendors.map((vendor) => <option value={vendor.id} key={vendor.id}>{vendor.name}</option>)}</select></label>
-            <label>Company bank account<select value={bankAccountId} onChange={(event) => setBankAccountId(event.target.value)} required><option value="">Select bank account</option>{bankAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {account.bankName} •••• {account.accountNoLast4}</option>)}</select></label>
+            <div className="exchange-option-field"><label htmlFor="exchange-vendor">Vendor</label><select id="exchange-vendor" value={vendorId} onChange={(event) => setVendorId(event.target.value)} required><option value="">{optionsLoading ? "Loading vendors…" : vendors.length ? "Select vendor" : "No vendors configured"}</option>{vendors.map((vendor) => <option value={vendor.id} key={vendor.id}>{vendor.name}</option>)}</select>{!optionsLoading && !optionsError && !vendors.length && <small className="exchange-option-help" role="status">Add a vendor or import the approved vendor workbook from <a href="#vendors">Vendor Master</a>.</small>}</div>
+            <div className="exchange-option-field"><label htmlFor="exchange-bank-account">Company bank account</label><select id="exchange-bank-account" value={bankAccountId} onChange={(event) => setBankAccountId(event.target.value)} required><option value="">{optionsLoading ? "Loading bank accounts…" : bankAccounts.length ? "Select bank account" : "No company accounts configured"}</option>{bankAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {account.bankName} •••• {account.accountNoLast4}</option>)}</select>{!optionsLoading && !optionsError && !bankAccounts.length && <small className="exchange-option-help" role="status">An Owner must configure a company bank account before exchanges can be recorded.</small>}</div>
             <label>Date<input type="date" value={date} onChange={(event) => setDate(event.target.value)} required /></label>
             <label>Transfer amount (₹)<input type="number" min="1" step="1" value={amount} onChange={(event) => setAmount(event.target.value)} required /></label>
             <label>UTR / reference<input value={utr} onChange={(event) => setUtr(event.target.value)} required /></label>
