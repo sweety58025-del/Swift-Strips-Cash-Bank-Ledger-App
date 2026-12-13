@@ -86,6 +86,42 @@ describe("writes against the migrated vendor schema", () => {
     expect(clientQuery.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true);
   });
 
+  it("allows an Owner to reset another active user's password", async () => {
+    clientQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('SELECT "id","active" FROM "User"')) {
+        return { rows: [{ id: "user-2", active: true }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 1 };
+    });
+    vi.spyOn(pool, "connect").mockResolvedValue({ query: clientQuery, release: vi.fn() } as never);
+
+    const response = await request(app)
+      .post("/admin/users/user-2/password")
+      .set("x-test-role", "OWNER")
+      .send({ password: "Reset-Password-For-User-2" });
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ reset: true, id: "user-2" });
+    const update = clientQuery.mock.calls.find(([sql]) => String(sql).includes('UPDATE "User" SET "passwordHash"'));
+    expect(await bcrypt.compare("Reset-Password-For-User-2", update?.[1][0])).toBe(true);
+    const audit = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "AuditLog"'));
+    expect(JSON.parse(String(audit?.[1][2]))).toEqual({ passwordReset: true });
+    expect(String(audit?.[1][2])).not.toContain("Reset-Password-For-User-2");
+    expect(clientQuery.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true);
+  });
+
+  it("does not allow Owner password reset to bypass self-service verification", async () => {
+    const connect = vi.spyOn(pool, "connect");
+
+    const response = await request(app)
+      .post("/admin/users/test-owner/password")
+      .set("x-test-role", "OWNER")
+      .send({ password: "Reset-Password-For-Owner" });
+
+    expect(response.status).toBe(409);
+    expect(connect).not.toHaveBeenCalled();
+  });
+
   it("refuses to remove the last active Owner", async () => {
     clientQuery.mockImplementation(async (sql: string) => {
       if (sql.includes(`WHERE "role"='OWNER' AND "active"=true`)) {
@@ -150,6 +186,96 @@ describe("writes against the migrated vendor schema", () => {
     const vendorInsert = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "Vendor"'));
     expect(vendorInsert?.[1]).toEqual([expect.any(String), "Name Only Supplier", null, null, null, null, null]);
     expect(clientQuery.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "VendorBankAccount"'))).toBe(false);
+  });
+
+  it("lists custody ledger entries and excludes mirrored distribution entries from the feed", async () => {
+    const listQuery = vi.spyOn(pool, "query").mockResolvedValue({
+      rows: [{
+        id: "dist-1",
+        date: new Date("2026-12-10T00:00:00.000Z"),
+        custodyId: "office",
+        custodyName: "Office Cash Box",
+        direction: "in",
+        amountPaise: 25000n,
+        reason: "distribution",
+        reference: "receipt-1",
+        handedTo: "Office Custodian",
+        acknowledgement: "Received in full",
+        state: "ACKNOWLEDGED",
+      }],
+      rowCount: 1,
+    } as never);
+
+    const response = await request(app)
+      .get("/custody/entries?from=2026-12-01&to=2026-12-31")
+      .set("x-test-role", "OWNER");
+
+    expect(response.status).toBe(200);
+    expect(response.body.items[0]).toMatchObject({
+      id: "dist-1",
+      custodyName: "Office Cash Box",
+      amountPaise: "25000",
+      state: "ACKNOWLEDGED",
+    });
+    expect(listQuery.mock.calls[0][1]).toEqual(["2026-12-01", "2026-12-31"]);
+    expect(String(listQuery.mock.calls[0][0])).toContain('WHERE e."reason"<>\'distribution\'');
+  });
+
+  it("counts acknowledged distributions only once in custody balances", async () => {
+    const balanceQuery = vi.spyOn(pool, "query").mockResolvedValue({
+      rows: [{ id: "office", name: "Office Cash Box", balance: "25000" }],
+      rowCount: 1,
+    } as never);
+
+    const response = await request(app).get("/custody").set("x-test-role", "OWNER");
+
+    expect(response.status).toBe(200);
+    expect(response.body.items[0].balancePaise).toBe("25000");
+    const sql = String(balanceQuery.mock.calls[0][0]);
+    expect(sql).toContain(`e."reason"<>'distribution'`);
+    expect(sql).toContain('SUM(d."amountPaise")');
+  });
+
+  it("rejects invalid date ranges for custody ledger entries", async () => {
+    const listQuery = vi.spyOn(pool, "query");
+
+    const response = await request(app)
+      .get("/custody/entries?from=2026-02-31&to=2026-03-01")
+      .set("x-test-role", "OWNER");
+
+    expect(response.status).toBe(400);
+    expect(listQuery).not.toHaveBeenCalled();
+  });
+
+  it("acknowledges a custody distribution once and prevents duplicate ledger credits", async () => {
+    let acknowledged = false;
+    clientQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('UPDATE "CashDistribution"')) {
+        if (acknowledged) return { rows: [], rowCount: 0 };
+        acknowledged = true;
+        return { rows: [{ receiptId: "receipt-1", custodyId: "office", amountPaise: 25000n }], rowCount: 1 };
+      }
+      if (sql.includes('SELECT "id" FROM "CashDistribution"')) {
+        return { rows: acknowledged ? [{ id: "distribution-1" }] : [], rowCount: acknowledged ? 1 : 0 };
+      }
+      return { rows: [], rowCount: 1 };
+    });
+    vi.spyOn(pool, "connect").mockResolvedValue({ query: clientQuery, release: vi.fn() } as never);
+
+    const first = await request(app)
+      .post("/distributions/distribution-1/acknowledge")
+      .set("x-test-role", "OWNER")
+      .send({ acknowledgement: "Received in full" });
+    const duplicate = await request(app)
+      .post("/distributions/distribution-1/acknowledge")
+      .set("x-test-role", "OWNER")
+      .send({ acknowledgement: "Received again" });
+
+    expect(first.status).toBe(200);
+    expect(duplicate.status).toBe(409);
+    expect(clientQuery.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO "CustodyEntry"'))).toHaveLength(1);
+    expect(clientQuery.mock.calls.filter(([sql]) => sql === "COMMIT")).toHaveLength(1);
+    expect(clientQuery.mock.calls.filter(([sql]) => sql === "ROLLBACK")).toHaveLength(1);
   });
 
   it("creates transfer and receipt legs atomically as one exchange", async () => {

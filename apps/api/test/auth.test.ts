@@ -94,6 +94,62 @@ describe("authentication flows", () => {
     }
   });
 
+  it("allows an authenticated user to change their password after verifying the current one", async () => {
+    const oldHash = await bcrypt.hash("Current-Password-123", 4);
+    const poolQuery = vi.spyOn(pool, "query").mockImplementation(async (sql: string) => {
+      if (sql.includes('SELECT "id","email","passwordHash","active" FROM "User"')) {
+        return { rows: [{ id: "test-owner", email: "owner@test.local", passwordHash: oldHash, active: true }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 1 };
+    });
+    const clientQuery = vi.fn(async (sql: string) => {
+      if (sql.includes('UPDATE "User" SET "passwordHash"')) return { rows: [{ id: "test-owner" }], rowCount: 1 };
+      return { rows: [], rowCount: 1 };
+    });
+    vi.spyOn(pool, "connect").mockResolvedValue({ query: clientQuery, release: vi.fn() } as never);
+    try {
+      const response = await request(app)
+        .post("/auth/password/change")
+        .set("x-test-role", "OWNER")
+        .send({ currentPassword: "Current-Password-123", newPassword: "New-Strong-Password-456" });
+
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual({ changed: true });
+      expect(response.headers["cache-control"]).toContain("no-store");
+      const update = clientQuery.mock.calls.find(([sql]) => sql.includes('UPDATE "User" SET "passwordHash"'));
+      expect(await bcrypt.compare("New-Strong-Password-456", update?.[1][0])).toBe(true);
+      const audit = clientQuery.mock.calls.find(([sql]) => sql.includes('INSERT INTO "AuditLog"'));
+      expect(JSON.parse(String(audit?.[1][2]))).toEqual({ passwordChanged: true });
+      expect(String(audit?.[1][2])).not.toContain("New-Strong-Password-456");
+      expect(clientQuery.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true);
+      expect(poolQuery.mock.calls.some(([sql]) => String(sql).includes('DELETE FROM "AuthLoginAttempt"'))).toBe(true);
+    } finally {
+      poolQuery.mockRestore();
+    }
+  });
+
+  it("rejects password changes with an incorrect current password", async () => {
+    const oldHash = await bcrypt.hash("Current-Password-123", 4);
+    const poolQuery = vi.spyOn(pool, "query").mockImplementation(async (sql: string) => {
+      if (sql.includes('SELECT "id","email","passwordHash","active" FROM "User"')) {
+        return { rows: [{ id: "test-owner", email: "owner@test.local", passwordHash: oldHash, active: true }], rowCount: 1 };
+      }
+      if (sql.includes('INSERT INTO "AuthLoginAttempt"')) return { rows: [{ failedAttempts: 1 }], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
+    });
+    try {
+      const response = await request(app)
+        .post("/auth/password/change")
+        .set("x-test-role", "OWNER")
+        .send({ currentPassword: "Wrong-Password-123", newPassword: "New-Strong-Password-456" });
+
+      expect(response.status).toBe(401);
+      expect(response.body).toMatchObject({ error: "Current password is incorrect", attemptsRemaining: 4 });
+    } finally {
+      poolQuery.mockRestore();
+    }
+  });
+
   it("restricts reset-request review to Owners", async () => {
     const response = await request(app)
       .get("/admin/password-reset-requests")

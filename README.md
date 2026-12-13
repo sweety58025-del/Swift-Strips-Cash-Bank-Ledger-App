@@ -72,6 +72,8 @@ New users are required to configure an authenticator app on first sign-in. The s
 
 Password reset requests are stored only for active accounts and always return the same acknowledgement. Owners can review pending requests through `GET /api/admin/password-reset-requests` and mark a request handled with `POST /api/admin/password-reset-requests/:id/handled`. This is a manual owner workflow; no reset email is sent.
 
+Signed-in users can change their own password from the account controls after confirming the current password; new passwords must be 12 to 128 characters. Owners can also issue a generated temporary password to another active user from **Users**. The temporary password is displayed only while the Users page remains open, so share it privately. Password resets do not change the user's authenticator-app enrollment.
+
 Apply authentication schema changes with `npm run db:migrate -w apps/api` before a manual API deployment. The Render Docker service applies migrations before startup.
 
 ## Deploy to Render

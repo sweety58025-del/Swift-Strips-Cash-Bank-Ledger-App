@@ -216,6 +216,108 @@ test("saves the transfer and cash distribution through one exchange request", as
   });
 });
 
+test("shows cash ledger activity and exports the selected account to CSV", async ({ page }) => {
+  await page.route("**/api/custody", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [
+      { id: "office", name: "Office Cash Box", balancePaise: "25000" },
+      { id: "home", name: "Home Custody", balancePaise: "0" },
+    ] }),
+  }));
+  await page.route("**/api/custody/entries", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [
+      {
+        id: "distribution-1",
+        date: "2026-12-10T00:00:00.000Z",
+        custodyId: "office",
+        custodyName: "Office Cash Box",
+        direction: "in",
+        amountPaise: "25000",
+        reason: "distribution",
+        reference: "receipt-1",
+        handedTo: "Office Custodian",
+        acknowledgement: "Received in full",
+        state: "ACKNOWLEDGED",
+      },
+      {
+        id: "distribution-2",
+        date: "2026-12-09T00:00:00.000Z",
+        custodyId: "home",
+        custodyName: "Home Custody",
+        direction: "in",
+        amountPaise: "10000",
+        reason: "distribution",
+        reference: "receipt-2",
+        handedTo: "Home Custodian",
+        acknowledgement: null,
+        state: "PENDING_ACKNOWLEDGEMENT",
+      },
+    ] }),
+  }));
+  await page.goto("/#cash");
+
+  await expect(page.getByText("Office Custodian")).toBeVisible();
+  await expect(page.getByText("Home Custodian")).toBeVisible();
+  await page.getByLabel("Filter cash ledger by account").selectOption("office");
+  await expect(page.getByText("Office Custodian")).toBeVisible();
+  await expect(page.getByText("Home Custodian")).toHaveCount(0);
+
+  const downloadPromise = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download CSV" }).click();
+  const download = await downloadPromise;
+  expect(download.suggestedFilename()).toBe("swift-cash-ledger.csv");
+  const stream = await download.createReadStream();
+  if (!stream) throw new Error("CSV export could not be read");
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+  const csv = Buffer.concat(chunks).toString("utf8");
+  expect(csv).toContain('"Office Cash Box"');
+  expect(csv).toContain('"250.00"');
+  expect(csv).not.toContain("Home Custody");
+});
+
+test("acknowledges a pending cash distribution from the custody ledger", async ({ page }) => {
+  const distribution = {
+    id: "distribution-2",
+    date: "2026-12-09T00:00:00.000Z",
+    custodyId: "home",
+    custodyName: "Home Custody",
+    direction: "in",
+    amountPaise: "10000",
+    reason: "distribution",
+    reference: "receipt-2",
+    handedTo: "Home Custodian",
+    acknowledgement: null as string | null,
+    state: "PENDING_ACKNOWLEDGEMENT",
+  };
+  await page.route("**/api/custody", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [{ id: "home", name: "Home Custody", balancePaise: "0" }] }),
+  }));
+  await page.route("**/api/custody/entries", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [distribution] }),
+  }));
+  await page.route("**/api/distributions/distribution-2/acknowledge", async (route) => {
+    expect(route.request().postDataJSON()).toEqual({ acknowledgement: "Received in full" });
+    distribution.acknowledgement = "Received in full";
+    distribution.state = "ACKNOWLEDGED";
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ acknowledged: true }) });
+  });
+  page.on("dialog", (dialog) => void dialog.accept("Received in full"));
+  await page.goto("/#cash");
+  await page.getByRole("button", { name: "Acknowledge" }).click();
+
+  await expect(page.getByRole("status")).toHaveText("Cash distribution acknowledged.");
+  await expect(page.getByText("acknowledged", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Acknowledge" })).toHaveCount(0);
+});
+
 test("creates a user and reveals the initial credentials once", async ({ page }) => {
   let submitted: Record<string, unknown> | undefined;
   const users = [{
@@ -263,6 +365,55 @@ test("creates a user and reveals the initial credentials once", async ({ page })
     password: initialPassword,
   });
   await expect(page.getByText("Setup required")).toBeVisible();
+});
+
+test("lets a signed-in user change their own password", async ({ page }) => {
+  let submitted: Record<string, string> | undefined;
+  await page.route("**/api/auth/password/change", async (route) => {
+    submitted = route.request().postDataJSON();
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ changed: true }) });
+  });
+  await page.goto("/#dashboard");
+  await page.getByRole("button", { name: "Change password" }).first().click();
+  await page.getByLabel("Current password").fill("Current-Password-123");
+  await page.getByLabel("New password", { exact: true }).fill("New-Strong-Password-456");
+  await page.getByLabel("Confirm new password").fill("New-Strong-Password-456");
+  await page.getByRole("button", { name: "Update password" }).click();
+
+  await expect(page.getByRole("status")).toHaveText("Password changed successfully.");
+  expect(submitted).toEqual({
+    currentPassword: "Current-Password-123",
+    newPassword: "New-Strong-Password-456",
+  });
+
+  await page.getByRole("button", { name: "Close" }).click();
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.getByRole("button", { name: "More" }).click();
+  await page.getByRole("button", { name: "Change password" }).click();
+  await expect(page.getByRole("dialog", { name: "Change password" })).toBeVisible();
+});
+
+test("lets an Owner issue a temporary password to another user", async ({ page }) => {
+  let submitted: Record<string, string> | undefined;
+  await page.route("**/api/admin/users", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [
+      { id: "user-1", email: "owner@example.test", name: "Finance Owner", role: "OWNER", active: true, totpEnabled: true, createdAt: "2026-01-01T00:00:00.000Z" },
+      { id: "user-2", email: "accounts@example.test", name: "Accounts Teammate", role: "ACCOUNTS", active: true, totpEnabled: true, createdAt: "2026-01-02T00:00:00.000Z" },
+    ] }),
+  }));
+  await page.route("**/api/admin/users/user-2/password", async (route) => {
+    submitted = route.request().postDataJSON();
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ reset: true, id: "user-2" }) });
+  });
+  page.on("dialog", (dialog) => void dialog.accept());
+  await page.goto("/#users");
+  await page.getByRole("button", { name: "Reset password" }).click();
+
+  await expect(page.getByRole("status")).toHaveText("Password reset for Accounts Teammate. Share the temporary password securely.");
+  await expect(page.getByLabel("Temporary password")).toHaveValue(/^[a-f0-9]{48}$/);
+  expect(submitted?.password).toMatch(/^[a-f0-9]{48}$/);
 });
 
 test("dark theme styles data panels and cards across workspace pages", async ({ page }) => {

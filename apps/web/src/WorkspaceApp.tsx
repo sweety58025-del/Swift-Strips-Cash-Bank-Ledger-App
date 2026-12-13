@@ -3,7 +3,7 @@ import type { FormEvent } from "react";
 import {
   ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Bell, CalendarDays,
   ChevronDown, CircleDollarSign, ClipboardCheck, Command, Copy, FileClock, FileText, Home,
-  LayoutDashboard, LogOut, Menu, Moon, MoreHorizontal, Plus, Search, Settings,
+  KeyRound, LayoutDashboard, LogOut, Menu, Moon, MoreHorizontal, Plus, Search, Settings,
   ShieldCheck, Sun, Users, Wallet, X,
 } from "lucide-react";
 import {
@@ -530,27 +530,109 @@ function ExchangeForm() {
 
 function CustodyPage({ cashRegister = false }: { cashRegister?: boolean }) {
   const [accounts, setAccounts] = useState<Array<{ id: string; name: string; balancePaise: string }>>([]);
+  const [entries, setEntries] = useState<Array<{
+    id: string;
+    date: string;
+    custodyId: string;
+    custodyName: string;
+    direction: "in" | "out";
+    amountPaise: string;
+    reason: string;
+    reference: string | null;
+    handedTo: string | null;
+    acknowledgement: string | null;
+    state: string;
+  }>>([]);
   const [summary, setSummary] = useState<Summary>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  useEffect(() => {
-    Promise.all([api("/api/custody"), api("/api/dashboard/summary")])
-      .then(([custody, dashboard]) => { setAccounts(custody.items); setSummary(dashboard); })
-      .catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load custody data"))
-      .finally(() => setLoading(false));
+  const [selectedAccount, setSelectedAccount] = useState("");
+  const [acknowledging, setAcknowledging] = useState("");
+  const [message, setMessage] = useState("");
+  const loadCustody = useCallback(async () => {
+    try {
+      setLoading(true);
+      setError("");
+      const [custody, dashboard, ledger] = await Promise.all([
+        api("/api/custody"),
+        api("/api/dashboard/summary"),
+        api("/api/custody/entries"),
+      ]);
+      setAccounts(custody.items);
+      setSummary(dashboard);
+      setEntries(ledger.items);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to load custody data");
+    } finally {
+      setLoading(false);
+    }
   }, []);
+  useEffect(() => { void loadCustody(); }, [loadCustody]);
   const title = cashRegister ? "Cash register" : "Custody accounts";
   if (loading) return <main className="workspace-main"><div className="list-skeleton"><div /><div /><div /></div></main>;
   if (error) return <main className="workspace-main"><div className="inline-error" role="alert">{error}<button onClick={() => location.reload()}>Retry</button></div></main>;
   const cashTotal = accounts.reduce((sum, account) => sum + BigInt(account.balancePaise), 0n);
+  const visibleEntries = entries.filter((entry) => !selectedAccount || entry.custodyId === selectedAccount);
+  async function acknowledge(entry: (typeof entries)[number]) {
+    const acknowledgement = window.prompt(`Confirm cash received by ${entry.handedTo ?? "custodian"}:`);
+    if (acknowledgement === null) return;
+    if (acknowledgement.trim().length < 2) {
+      setError("Enter an acknowledgement of at least two characters.");
+      return;
+    }
+    try {
+      setAcknowledging(entry.id);
+      setError("");
+      await api(`/api/distributions/${entry.id}/acknowledge`, {
+        method: "POST",
+        body: JSON.stringify({ acknowledgement: acknowledgement.trim() }),
+      });
+      await loadCustody();
+      setMessage("Cash distribution acknowledged.");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to acknowledge distribution");
+    } finally {
+      setAcknowledging("");
+    }
+  }
+  function exportEntries() {
+    const csvCell = (value: string | null) => {
+      let text = value ?? "";
+      if (/^[\t\r ]*[=+\-@]/.test(text)) text = `'${text}`;
+      return `"${text.replaceAll('"', '""')}"`;
+    };
+    const rows = [
+      ["Date", "Cash ledger", "Direction", "Amount (INR)", "Entry type", "Reference", "Handed to", "Acknowledgement", "Status"],
+      ...visibleEntries.map((entry) => [
+        new Date(entry.date).toISOString(),
+        entry.custodyName,
+        entry.direction === "in" ? "Cash in" : "Cash out",
+        (Number(entry.amountPaise) / 100).toFixed(2),
+        entry.reason,
+        entry.reference,
+        entry.handedTo,
+        entry.acknowledgement,
+        entry.state.replaceAll("_", " "),
+      ]),
+    ];
+    const csv = rows.map((row) => row.map(csvCell).join(",")).join("\r\n");
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    link.download = "swift-cash-ledger.csv";
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  }
   return (
     <main className="workspace-main">
-      <header className="page-heading"><div><p className="eyebrow">Cash control</p><h1>{title}</h1><p>Separate cash-in-hand balances and acknowledged custodian entries</p></div><button className="primary-button"><Plus size={16} /> New distribution</button></header>
+      <header className="page-heading"><div><p className="eyebrow">Cash control</p><h1>{title}</h1><p>Separate cash-in-hand balances and acknowledged custodian entries</p></div><a className="primary-button" href="#exchange"><Plus size={16} /> New exchange</a></header>
+      {message && <div className="inline-success" role="status">{message}</div>}
       {cashRegister && <section className="cash-register-summary"><div><span>Cash in custody</span><strong>{rupees(cashTotal.toString())}</strong></div><div><span>Unallocated cash</span><strong>{rupees(summary?.unallocatedPaise ?? "0")}</strong></div><div><span>Physical count</span><strong>Not counted</strong></div><button className="secondary-button"><ClipboardCheck size={16} /> Count and close</button></section>}
       {!accounts.length ? <section className="panel"><EmptyState title="No custody accounts" detail="Add named custody accounts before distributing receipt cash." /></section> : (
-        <div className="custody-card-grid">{accounts.map((account) => <article className="panel custody-card" key={account.id}><div className="custody-card-header"><span className="kpi-icon blue"><Wallet size={17} /></span><button className="icon-button" aria-label="Custody account menu"><MoreHorizontal size={17} /></button></div><p>{account.name}</p><strong>{rupees(account.balancePaise)}</strong><small>Own ledger balance · acknowledged entries</small><a className="text-button" href="#cash">View transactions <ArrowUpRight size={14} /></a></article>)}</div>
+        <div className="custody-card-grid">{accounts.map((account) => <article className="panel custody-card" key={account.id}><div className="custody-card-header"><span className="kpi-icon blue"><Wallet size={17} /></span></div><p>{account.name}</p><strong>{rupees(account.balancePaise)}</strong><small>Own ledger balance · acknowledged entries</small><button className="text-button" type="button" onClick={() => { setSelectedAccount(account.id); document.getElementById("custody-ledger-history")?.scrollIntoView({ behavior: "smooth" }); }}>View transactions <ArrowUpRight size={14} /></button></article>)}</div>
       )}
-      <section className="panel table-panel"><PanelTitle eyebrow="Ledger history" title="Recent custody entries" action="Download" /><EmptyState title="Entry history is not available yet" detail="The custody endpoint currently returns balances only. Entry history will appear when the ledger feed endpoint is connected." /></section>
+      <section id="custody-ledger-history" className="panel table-panel"><div className="list-toolbar"><PanelTitle eyebrow="Cash distribution ledger" title="Cash activity" /><div className="panel-actions"><label>Cash ledger<select aria-label="Filter cash ledger by account" value={selectedAccount} onChange={(event) => setSelectedAccount(event.target.value)}><option value="">All ledgers</option>{accounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></label><button className="secondary-button" type="button" onClick={exportEntries} disabled={!visibleEntries.length}>Download CSV</button></div></div>
+        {!visibleEntries.length ? <EmptyState title="No cash activity recorded" detail="Acknowledged distributions and other cash ledger movements will appear here." /> : <div className="vendor-table-wrap"><table className="data-table"><thead><tr><th>Date</th><th>Cash ledger</th><th>Movement</th><th>Amount</th><th>Entry / recipient</th><th>Status</th><th /></tr></thead><tbody>{visibleEntries.map((entry) => <tr key={entry.id}><td>{new Date(entry.date).toLocaleDateString("en-IN")}</td><td>{entry.custodyName}</td><td><span className={`entry-type ${entry.direction === "in" ? "receipt" : "transfer"}`}>{entry.direction === "in" ? "Cash in" : "Cash out"}</span></td><td className="amount-cell">{rupees(entry.amountPaise)}</td><td><strong>{entry.handedTo ?? entry.reason.replaceAll("_", " ")}</strong><small>{entry.acknowledgement ?? entry.reference ?? "—"}</small></td><td><span className="status-pill">{entry.state.replaceAll("_", " ").toLowerCase()}</span></td><td>{entry.state === "PENDING_ACKNOWLEDGEMENT" && entry.reason === "distribution" ? <button className="text-button" type="button" disabled={acknowledging === entry.id} onClick={() => void acknowledge(entry)}>{acknowledging === entry.id ? "Saving…" : "Acknowledge"}</button> : "—"}</td></tr>)}</tbody></table></div>}
+      </section>
     </main>
   );
 }
@@ -588,9 +670,10 @@ function PendingFeaturePage({ title, eyebrow, detail }: { title: string; eyebrow
 function UserManagement({ currentUserId }: { currentUserId: string }) {
   const [users, setUsers] = useState<ManagedUser[]>([]);
   const [form, setForm] = useState<{ name: string; email: string; role: UserRole }>({ name: "", email: "", role: "ACCOUNTS" });
-  const [credentials, setCredentials] = useState<{ email: string; password: string }>();
+  const [credentials, setCredentials] = useState<{ email: string; password: string; purpose: "initial" | "reset" }>();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [resettingUserId, setResettingUserId] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [copied, setCopied] = useState(false);
@@ -622,7 +705,7 @@ function UserManagement({ currentUserId }: { currentUserId: string }) {
         method: "POST",
         body: JSON.stringify({ ...form, email: form.email.trim().toLowerCase(), password }),
       });
-      setCredentials({ email: form.email.trim().toLowerCase(), password });
+      setCredentials({ email: form.email.trim().toLowerCase(), password, purpose: "initial" });
       setMessage("Account created. Share its initial password securely.");
       setForm({ name: "", email: "", role: "ACCOUNTS" });
       await loadUsers();
@@ -647,6 +730,28 @@ function UserManagement({ currentUserId }: { currentUserId: string }) {
       await loadUsers();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Unable to update user");
+    }
+  }
+
+  async function resetUserPassword(user: ManagedUser) {
+    if (!window.confirm(`Generate a new temporary password for ${user.name}? They will need the new password at their next sign-in.`)) return;
+    const password = createInitialPassword();
+    setResettingUserId(user.id);
+    setError("");
+    setMessage("");
+    setCredentials(undefined);
+    setCopied(false);
+    try {
+      await api(`/api/admin/users/${encodeURIComponent(user.id)}/password`, {
+        method: "POST",
+        body: JSON.stringify({ password }),
+      });
+      setCredentials({ email: user.email, password, purpose: "reset" });
+      setMessage(`Password reset for ${user.name}. Share the temporary password securely.`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to reset user password");
+    } finally {
+      setResettingUserId("");
     }
   }
 
@@ -684,9 +789,9 @@ function UserManagement({ currentUserId }: { currentUserId: string }) {
             <button className="primary-button" type="submit" disabled={saving}>{saving ? "Creating account…" : "Create user"}</button>
           </form>
           {credentials && <section className="initial-password-panel">
-            <strong>Initial sign-in details</strong>
+            <strong>{credentials.purpose === "initial" ? "Initial sign-in details" : "Temporary sign-in details"}</strong>
             <span>{credentials.email}</span>
-            <label>Initial password<input readOnly autoComplete="off" value={credentials.password} /></label>
+            <label>{credentials.purpose === "initial" ? "Initial password" : "Temporary password"}<input readOnly autoComplete="off" value={credentials.password} /></label>
             <button className="secondary-button" type="button" onClick={() => void copyInitialPassword()}><Copy size={15} />{copied ? "Copied" : "Copy password"}</button>
             <small>Share this password privately. It is shown only until you leave this page.</small>
           </section>}
@@ -700,7 +805,7 @@ function UserManagement({ currentUserId }: { currentUserId: string }) {
               <td>{account.role === "ACCOUNTS" ? "Accounts" : account.role === "CEO" ? "CEO" : "Owner"}</td>
               <td><span className={`status-chip ${account.totpEnabled ? "active" : "blocked"}`}>{account.totpEnabled ? "Enabled" : "Setup required"}</span></td>
               <td><span className={`status-chip ${account.active ? "active" : "archived"}`}>{account.active ? "Active" : "Inactive"}</span></td>
-              <td>{!currentUserId || account.id === currentUserId ? <span className="current-user-label">{currentUserId ? "Current account" : "Verifying account…"}</span> : <button className="secondary-button user-toggle-button" type="button" onClick={() => void toggleActive(account)}>{account.active ? "Deactivate" : "Activate"}</button>}</td>
+              <td>{!currentUserId || account.id === currentUserId ? <span className="current-user-label">{currentUserId ? "Current account" : "Verifying account…"}</span> : <div className="user-row-actions">{account.active && <button className="secondary-button user-toggle-button" type="button" disabled={resettingUserId === account.id} onClick={() => void resetUserPassword(account)}>{resettingUserId === account.id ? "Resetting…" : "Reset password"}</button>}<button className="secondary-button user-toggle-button" type="button" onClick={() => void toggleActive(account)}>{account.active ? "Deactivate" : "Activate"}</button></div>}</td>
             </tr>)}</tbody></table></div>
           )}
         </section>
@@ -727,12 +832,64 @@ function CommandPalette({ onClose }: { onClose: () => void }) {
   return <div className="command-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="command-palette" role="dialog" aria-modal="true" aria-label="Search the workspace"><label><Search size={18} /><input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search vendors, UTR, amount or jump to…" /><kbd>Esc</kbd></label>{visiblePages.length > 0 && <div className="command-group"><small>Pages</small>{visiblePages.map((page) => <a href={page.href} onClick={onClose} key={page.href}><LayoutDashboard size={16} />{page.title}<ArrowUpRight size={14} /></a>)}</div>}{vendors.length > 0 && <div className="command-group"><small>Vendors</small>{vendors.map((vendor) => <a href={`#vendor/${vendor.id}`} onClick={onClose} key={vendor.id}><Users size={16} />{vendor.name}<span>{vendor.statusText}</span></a>)}</div>}{query.length >= 2 && !vendors.length && !visiblePages.length && <p className="command-empty">No vendors or pages matched that search.</p>}</section></div>;
 }
 
+function ChangePasswordDialog({ onClose }: { onClose: () => void }) {
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    setMessage("");
+    if (newPassword !== confirmation) {
+      setError("New password and confirmation do not match.");
+      return;
+    }
+    if (newPassword === currentPassword) {
+      setError("New password must be different from the current password.");
+      return;
+    }
+    setSaving(true);
+    try {
+      await api("/api/auth/password/change", {
+        method: "POST",
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmation("");
+      setMessage("Password changed successfully.");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to change password");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <div className="command-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="command-palette password-change-dialog" role="dialog" aria-modal="true" aria-labelledby="password-change-title">
+    <h2 id="password-change-title">Change password</h2>
+    <p>Verify your current password and choose a new one with at least 12 characters.</p>
+    {error && <div className="inline-error" role="alert">{error}</div>}
+    {message && <div className="inline-success" role="status">{message}</div>}
+    <form onSubmit={submit}>
+      <label>Current password<input type="password" autoComplete="current-password" minLength={8} maxLength={128} required value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} /></label>
+      <label>New password<input type="password" autoComplete="new-password" minLength={12} maxLength={128} required value={newPassword} onChange={(event) => setNewPassword(event.target.value)} /></label>
+      <label>Confirm new password<input type="password" autoComplete="new-password" minLength={12} maxLength={128} required value={confirmation} onChange={(event) => setConfirmation(event.target.value)} /></label>
+      <div className="password-change-actions"><button className="secondary-button" type="button" onClick={onClose}>Close</button><button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Update password"}</button></div>
+    </form>
+  </section></div>;
+}
+
 export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: boolean) => void }) {
   const [route, setRoute] = useState(location.hash.slice(1) || "dashboard");
   const [dateFilter, setDateFilter] = useState(() => getDateFilter("This month"));
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem("swift-ledger-sidebar-collapsed") === "true");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [passwordChangeOpen, setPasswordChangeOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     const saved = localStorage.getItem("swift-ledger-theme");
@@ -771,7 +928,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); setSearchOpen(true); }
-      if (event.key === "Escape") { setSearchOpen(false); setMobileNavOpen(false); }
+      if (event.key === "Escape") { setSearchOpen(false); setPasswordChangeOpen(false); setMobileNavOpen(false); }
       if (event.key.toLowerCase() === "n" && !["INPUT", "TEXTAREA"].includes((event.target as HTMLElement).tagName)) location.hash = "exchange";
     };
     window.addEventListener("keydown", onKey);
@@ -849,7 +1006,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
         <div className="sidebar-bottom">
           <button className="sidebar-link sidebar-theme" onClick={() => setTheme((current) => current === "light" ? "dark" : "light")}>{theme === "light" ? <Moon size={18} /> : <Sun size={18} />}<span>{theme === "light" ? "Dark mode" : "Light mode"}</span></button>
           <button className="sidebar-collapse" onClick={() => { const next = !sidebarCollapsed; setSidebarCollapsed(next); localStorage.setItem("swift-ledger-sidebar-collapsed", String(next)); }} aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}><Menu size={17} /><span>Collapse sidebar</span></button>
-          <div className="user-profile"><span className="profile-avatar">{(user?.name ?? "U").slice(0, 1).toUpperCase()}</span><div className="profile-copy"><strong>{user?.name ?? "Finance user"}</strong><small>{user?.role ?? "Team member"}</small></div><button className="profile-logout" aria-label="Sign out" onClick={async () => { await api("/api/auth/logout", { method: "POST" }); onSignOut(false); }}><LogOut size={16} /></button></div>
+          <div className="user-profile"><span className="profile-avatar">{(user?.name ?? "U").slice(0, 1).toUpperCase()}</span><div className="profile-copy"><strong>{user?.name ?? "Finance user"}</strong><small>{user?.role ?? "Team member"}</small></div><button className="profile-password" aria-label="Change password" title="Change password" onClick={() => setPasswordChangeOpen(true)}><KeyRound size={16} /></button><button className="profile-logout" aria-label="Sign out" onClick={async () => { await api("/api/auth/logout", { method: "POST" }); onSignOut(false); }}><LogOut size={16} /></button></div>
         </div>
       </aside>
 
@@ -857,7 +1014,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
         <header className="workspace-topbar">
           <div className="topbar-title"><button className="mobile-menu-button" onClick={() => setMobileNavOpen((current) => !current)} aria-label={mobileNavOpen ? "Close navigation" : "Open navigation"} aria-expanded={mobileNavOpen}><Menu size={18} /></button><div><span>{currentPage.eyebrow}</span><strong>{currentPage.title}</strong></div></div>
           <button className="global-search" onClick={() => setSearchOpen(true)}><Search size={16} /><span>Search vendors, UTR, amount…</span><kbd><Command size={11} /> K</kbd></button>
-          <div className="topbar-actions"><DateRangeControl value={dateFilter} onChange={setDateFilter} /><a className="notification-button" href="#approvals" aria-label="Notifications"><Bell size={18} />{approvalCount > 0 && <i />}</a><a className="primary-button topbar-new" href="#exchange"><Plus size={16} /> New exchange</a></div>
+          <div className="topbar-actions"><DateRangeControl value={dateFilter} onChange={setDateFilter} /><button className="password-change-shortcut" type="button" aria-label="Change password" title="Change password" onClick={() => setPasswordChangeOpen(true)}><KeyRound size={16} /></button><a className="notification-button" href="#approvals" aria-label="Notifications"><Bell size={18} />{approvalCount > 0 && <i />}</a><a className="primary-button topbar-new" href="#exchange"><Plus size={16} /> New exchange</a></div>
         </header>
         {userError && <div className="error-box session-error-banner" role="alert"><span>Could not verify your session: {userError}</span><button className="secondary-button" type="button" onClick={() => void loadUser()}>Retry</button></div>}
         <div className="workspace-content">{content}</div>
@@ -870,8 +1027,9 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
         <a className={route === "cash" || route === "custody" ? "active" : ""} href="#cash"><Wallet size={18} /><span>Cash</span></a>
         <button className={moreOpen ? "active" : ""} onClick={() => setMoreOpen((open) => !open)}><MoreHorizontal size={18} /><span>More</span></button>
       </nav>
-      {moreOpen && <div className="mobile-more-menu">{navGroups.flatMap((group) => group.items).filter((item) => !["dashboard", "vendors", "cash"].includes(item.id)).map((item) => <a href={`#${item.id}`} onClick={() => setMoreOpen(false)} key={item.id}>{item.icon}{item.label}</a>)}</div>}
+      {moreOpen && <div className="mobile-more-menu">{navGroups.flatMap((group) => group.items).filter((item) => !["dashboard", "vendors", "cash"].includes(item.id)).map((item) => <a href={`#${item.id}`} onClick={() => setMoreOpen(false)} key={item.id}>{item.icon}{item.label}</a>)}<button type="button" onClick={() => { setMoreOpen(false); setPasswordChangeOpen(true); }}><KeyRound size={16} />Change password</button></div>}
       {searchOpen && <CommandPalette onClose={() => setSearchOpen(false)} />}
+      {passwordChangeOpen && <ChangePasswordDialog onClose={() => setPasswordChangeOpen(false)} />}
     </div>
   );
 }
