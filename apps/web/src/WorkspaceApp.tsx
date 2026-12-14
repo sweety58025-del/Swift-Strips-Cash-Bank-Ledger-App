@@ -28,7 +28,7 @@ type Summary = {
   recentExchanges: Array<{ id: string; date: string; vendorId: string; vendorName: string; type: string; amountPaise: string; state: string; reference: string }>;
 };
 
-type Vendor = { id: string; name: string; phone: string | null; status: string; accountNoLast4: string | null; netPaise: string; statusText: string; pendingDays?: number };
+type Vendor = { id: string; name: string; phone: string | null; status: string; accountNoLast4: string | null; netPaise: string; openingPaise?: string; statusText: string; pendingDays?: number };
 type ManagedUser = { id: string; email: string; name: string; role: "OWNER" | "CEO" | "ACCOUNTS"; active: boolean; totpEnabled: boolean; createdAt: string };
 type UserRole = ManagedUser["role"];
 type DateFilter = { from: string; to: string; label: string };
@@ -120,6 +120,13 @@ function createInitialPassword() {
 }
 
 function Dashboard({ dateFilter, onDateFilterChange }: { dateFilter: DateFilter; onDateFilterChange: (value: DateFilter) => void }) {
+  const [recordOpen, setRecordOpen] = useState(false);
+  const [recordTab, setRecordTab] = useState<"single" | "swap" | "opening">("opening");
+  const [openingTarget, setOpeningTarget] = useState<"vendor" | "custody">("vendor");
+  const [openingRecord, setOpeningRecord] = useState({ vendorId: "", custodyId: "", direction: "TO_TAKE", amount: "", date: dateInputValue(new Date()), note: "" });
+  const [saving] = useState(false);
+  const vendors: Vendor[] = [];
+  const submitOpening = (event: FormEvent) => event.preventDefault();
   const [summary, setSummary] = useState<Summary>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -180,6 +187,7 @@ function Dashboard({ dateFilter, onDateFilterChange }: { dateFilter: DateFilter;
         <div className="position-net"><span>Net position</span><strong>{oweUs === weOwe ? "Settled overall" : oweUs > weOwe ? `Net vendor dues ${rupees((oweUs - weOwe).toString())}` : `Net payable ${rupees((weOwe - oweUs).toString())}`}</strong></div>
         <div className="position-split" aria-label={`Vendors owe us share ${oweUsShare} percent`}><span style={{ width: `${oweUsShare}%` }} /></div>
       </section>
+      {recordOpen && <div className="modal-backdrop" role="presentation"><section className="modal-panel" role="dialog" aria-modal="true" aria-labelledby="record-transaction-title"><div className="panel-heading"><div><p className="eyebrow">Record transaction</p><h2 id="record-transaction-title">Opening balance</h2></div><button className="icon-button" type="button" aria-label="Close" onClick={() => setRecordOpen(false)}><X size={18} /></button></div><div className="ledger-tabs"><button className={recordTab === "single" ? "active" : ""} onClick={() => setRecordTab("single")}>Single entry</button><button className={recordTab === "swap" ? "active" : ""} onClick={() => setRecordTab("swap")}>Barter swap & cash split</button><button className={recordTab === "opening" ? "active" : ""} onClick={() => setRecordTab("opening")}>Opening balance</button></div>{recordTab !== "opening" ? <div className="empty-state"><h3>{recordTab === "single" ? "Use the existing transfer / receipt forms" : "Use the existing exchange form"}</h3><a className="primary-button" href="#exchange">Open exchange form</a></div> : <form className="opening-modal-form" onSubmit={submitOpening}><div className="opening-target-toggle"><button type="button" className={openingTarget === "vendor" ? "selected" : ""} onClick={() => setOpeningTarget("vendor")}>Vendor</button><button type="button" className={openingTarget === "custody" ? "selected" : ""} onClick={() => setOpeningTarget("custody")}>Office / Home / Cash pool</button></div>{openingTarget === "vendor" ? <label>Vendor<select value={openingRecord.vendorId} onChange={(event) => setOpeningRecord({ ...openingRecord, vendorId: event.target.value })}><option value="">Select vendor</option>{vendors.map((vendor) => <option value={vendor.id} key={vendor.id}>{vendor.name}</option>)}</select></label> : <label>Cash ledger<select value={openingRecord.custodyId} onChange={(event) => setOpeningRecord({ ...openingRecord, custodyId: event.target.value })}><option value="">Select cash ledger</option><option value="office">Office Cash Box</option><option value="home">Home Custody</option><option value="pool">Cash Pool</option></select></label>}<div className="opening-direction"><button type="button" className={openingRecord.direction === "TO_TAKE" ? "selected" : ""} onClick={() => setOpeningRecord({ ...openingRecord, direction: "TO_TAKE" })}><strong>To Take (+)</strong><small>{openingTarget === "vendor" ? "Vendor owes you before entries" : "Cash in hand"}</small></button><button type="button" className={openingRecord.direction === "TO_PAY" ? "selected" : ""} onClick={() => setOpeningRecord({ ...openingRecord, direction: "TO_PAY" })}><strong>To Pay (−)</strong><small>{openingTarget === "vendor" ? "You owe vendor before entries" : "Cash owed out"}</small></button></div><label>Amount (₹)<input type="number" min="0" step="0.01" placeholder="e.g. 5000, enter 0 to clear" value={openingRecord.amount} onChange={(event) => setOpeningRecord({ ...openingRecord, amount: event.target.value })} /></label><label>Opening date<input type="date" max={dateInputValue(new Date())} value={openingRecord.date} onChange={(event) => setOpeningRecord({ ...openingRecord, date: event.target.value })} /></label><label>Note<input value={openingRecord.note} onChange={(event) => setOpeningRecord({ ...openingRecord, note: event.target.value })} placeholder="Previous balance brought forward" /></label><aside className="opening-preview"><p className="eyebrow">Balance preview</p><dl><dt>Opening balance</dt><dd>{openingRecord.amount ? rupees(String(Math.round(Number(openingRecord.amount) * 100))) : "—"}</dd><dt>+ Transfers sent</dt><dd>—</dd><dt>− Cash received</dt><dd>—</dd><dt>= Current balance</dt><dd>{openingRecord.amount ? rupees(String((openingRecord.direction === "TO_TAKE" ? -1 : 1) * Math.round(Number(openingRecord.amount) * 100))) : "—"}</dd></dl><strong>{openingRecord.amount ? openingRecord.direction === "TO_TAKE" ? `Vendor owes you ${rupees(String(Math.round(Number(openingRecord.amount) * 100)))}` : `You owe vendor ${rupees(String(Math.round(Number(openingRecord.amount) * 100)))}` : "Enter an opening amount"}</strong></aside><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setRecordOpen(false)}>Cancel</button><button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Record opening"}</button></div></form>}</section></div>}
 
       <section className="kpi-grid dashboard-kpis" aria-label="Cash ledger key metrics">
         {cards.map((card) => (
@@ -281,7 +289,7 @@ function Dashboard({ dateFilter, onDateFilterChange }: { dateFilter: DateFilter;
   );
 }
 
-function Vendors() {
+function Vendors({ userRole }: { userRole?: UserRole }) {
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -289,6 +297,12 @@ function Vendors() {
   const [filter, setFilter] = useState("All vendors");
   const [addOpen, setAddOpen] = useState(false);
   const [vendorForm, setVendorForm] = useState({ name: "", phone: "", bankHolder: "", bankName: "", accountNo: "", ifsc: "", gstinPan: "" });
+  const [openingOpen, setOpeningOpen] = useState(false);
+  const [openingForm, setOpeningForm] = useState({ direction: "TO_TAKE", amount: "", asOfDate: dateInputValue(new Date()), note: "" });
+  const [recordOpen, setRecordOpen] = useState(false);
+  const [recordTab, setRecordTab] = useState<"single" | "swap" | "opening">("opening");
+  const [openingTarget, setOpeningTarget] = useState<"vendor" | "custody">("vendor");
+  const [openingRecord, setOpeningRecord] = useState({ vendorId: "", custodyId: "", direction: "TO_TAKE", amount: "", date: dateInputValue(new Date()), note: "" });
   const [saving, setSaving] = useState(false);
   const [success, setSuccess] = useState("");
   const [view, setView] = useState<"table" | "grid">("table");
@@ -321,8 +335,16 @@ function Vendors() {
     setError("");
     setSuccess("");
     try {
-      await api("/api/vendors", { method: "POST", body: JSON.stringify({ ...vendorForm, idempotencyKey: crypto.randomUUID() }) });
+      const opening = openingForm.amount.trim() ? {
+        direction: openingForm.direction,
+        amountPaise: Math.round(Number(openingForm.amount) * 100),
+        asOfDate: openingForm.asOfDate,
+        note: openingForm.note || undefined,
+      } : undefined;
+      await api("/api/vendors", { method: "POST", body: JSON.stringify({ ...vendorForm, opening, idempotencyKey: crypto.randomUUID() }) });
       setVendorForm({ name: "", phone: "", bankHolder: "", bankName: "", accountNo: "", ifsc: "", gstinPan: "" });
+      setOpeningForm({ direction: "TO_TAKE", amount: "", asOfDate: dateInputValue(new Date()), note: "" });
+      setOpeningOpen(false);
       setAddOpen(false);
       setSuccess("Vendor added.");
       await loadVendors();
@@ -330,14 +352,40 @@ function Vendors() {
     finally { setSaving(false); }
   }
 
+  async function submitOpening(event: FormEvent) {
+    event.preventDefault();
+    if (!openingRecord.amount) return;
+    setSaving(true);
+    setError("");
+    try {
+      const amountPaise = Math.round(Number(openingRecord.amount) * 100);
+      const body = { direction: openingRecord.direction, amountPaise, asOfDate: openingRecord.date, note: openingRecord.note || undefined, idempotencyKey: crypto.randomUUID() };
+      if (openingTarget === "vendor") {
+        if (!openingRecord.vendorId) throw new Error("Choose a vendor");
+        await api(`/api/vendors/${openingRecord.vendorId}/opening-balance`, { method: "POST", body: JSON.stringify(body) });
+      } else {
+        if (!openingRecord.custodyId) throw new Error("Choose a cash ledger");
+        await api(`/api/custody/${openingRecord.custodyId}/opening-balance`, { method: "POST", body: JSON.stringify(body) });
+      }
+      setSuccess("Opening balance recorded.");
+      setRecordOpen(false);
+      await loadVendors();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to record opening balance");
+    } finally { setSaving(false); }
+  }
+
   return (
     <main className="workspace-main">
-      <header className="page-heading"><div><p className="eyebrow">Vendor master</p><h1>Vendors</h1><p>{loading ? "Loading connected ledger…" : `${vendors.length} vendor records · balances from posted entries`}</p></div><button className="primary-button" type="button" onClick={() => setAddOpen((open) => !open)}><Plus size={17} /> Add vendor</button></header>
+      <header className="page-heading"><div><p className="eyebrow">Vendor master</p><h1>Vendors</h1><p>{loading ? "Loading connected ledger…" : `${vendors.length} vendor records · balances from posted entries`}</p></div><div className="page-actions">{userRole !== "CEO" && <button className="secondary-button" type="button" onClick={() => setRecordOpen(true)}>Record transaction</button>}<button className="primary-button" type="button" onClick={() => setAddOpen((open) => !open)}><Plus size={17} /> Add vendor</button></div></header>
       {error && <div className="inline-error" role="alert">{error}<button onClick={() => void loadVendors()}>Retry</button></div>}
       {success && <div className="inline-success" role="status">{success}</div>}
       {addOpen && <section className="panel add-vendor-panel"><div className="panel-heading"><h2>Add vendor</h2><button className="icon-button" type="button" aria-label="Close form" onClick={() => setAddOpen(false)}><X size={18} /></button></div><form className="vendor-create-form" onSubmit={createVendor}>{([
         ["name", "Vendor name"], ["phone", "Phone"], ["bankHolder", "Account holder"], ["bankName", "Bank name"], ["accountNo", "Account number"], ["ifsc", "IFSC"], ["gstinPan", "GSTIN / PAN"],
-      ] as const).map(([field, label]) => <label key={field}>{label}{field !== "name" && <span className="field-optional" aria-hidden="true">Optional</span>}<input required={field === "name"} value={vendorForm[field]} onChange={(event) => setVendorForm({ ...vendorForm, [field]: event.target.value })} /></label>)}<p className="vendor-form-note">Only the vendor name is required. To save bank details, enter bank name, account number and IFSC together.</p><button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Save vendor"}</button></form></section>}
+      ] as const).map(([field, label]) => <label key={field}>{label}{field !== "name" && <span className="field-optional" aria-hidden="true">Optional</span>}<input required={field === "name"} value={vendorForm[field]} onChange={(event) => setVendorForm({ ...vendorForm, [field]: event.target.value })} /></label>)}
+        {userRole !== "CEO" && <section className="opening-form-section"><button type="button" className="text-button" onClick={() => setOpeningOpen((open) => !open)}><span className="eyebrow">Opening balance</span>{openingOpen ? "Collapse" : "Add optional opening"}</button>{openingOpen && <div className="opening-grid"><div className="opening-direction"><button type="button" className={openingForm.direction === "TO_TAKE" ? "selected" : ""} onClick={() => setOpeningForm({ ...openingForm, direction: "TO_TAKE" })}><strong>To Take (+)</strong><small>Vendor owes you before entries</small></button><button type="button" className={openingForm.direction === "TO_PAY" ? "selected" : ""} onClick={() => setOpeningForm({ ...openingForm, direction: "TO_PAY" })}><strong>To Pay (−)</strong><small>You owe vendor before entries</small></button></div><label>Amount (₹)<input type="number" min="0" step="0.01" placeholder="e.g. 5000" value={openingForm.amount} onChange={(event) => setOpeningForm({ ...openingForm, amount: event.target.value })} /></label><label>As-of date<input type="date" max={dateInputValue(new Date())} value={openingForm.asOfDate} onChange={(event) => setOpeningForm({ ...openingForm, asOfDate: event.target.value })} /></label><label>Note<input value={openingForm.note} onChange={(event) => setOpeningForm({ ...openingForm, note: event.target.value })} placeholder="Previous balance brought forward" /></label></div>}</section>}
+        <p className="vendor-form-note">Only the vendor name is required. To save bank details, enter bank name, account number and IFSC together.</p><button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Save vendor"}</button></form></section>}
+      {recordOpen && <div className="modal-backdrop" role="presentation"><section className="modal-panel" role="dialog" aria-modal="true" aria-labelledby="record-opening-title"><div className="panel-heading"><div><p className="eyebrow">Record transaction</p><h2 id="record-opening-title">Opening balance</h2></div><button className="icon-button" type="button" aria-label="Close" onClick={() => setRecordOpen(false)}><X size={18} /></button></div><div className="ledger-tabs"><button className={recordTab === "single" ? "active" : ""} onClick={() => setRecordTab("single")}>Single entry</button><button className={recordTab === "swap" ? "active" : ""} onClick={() => setRecordTab("swap")}>Barter swap & cash split</button><button className={recordTab === "opening" ? "active" : ""} onClick={() => setRecordTab("opening")}>Opening balance</button></div>{recordTab === "opening" ? <form className="opening-modal-form" onSubmit={submitOpening}><div className="opening-target-toggle"><button type="button" className={openingTarget === "vendor" ? "selected" : ""} onClick={() => setOpeningTarget("vendor")}>Vendor</button><button type="button" className={openingTarget === "custody" ? "selected" : ""} onClick={() => setOpeningTarget("custody")}>Office / Home / Cash pool</button></div>{openingTarget === "vendor" ? <label>Vendor<select value={openingRecord.vendorId} onChange={(event) => setOpeningRecord({ ...openingRecord, vendorId: event.target.value })}><option value="">Select vendor</option>{vendors.map((vendor) => <option value={vendor.id} key={vendor.id}>{vendor.name}</option>)}</select></label> : <label>Cash ledger<select value={openingRecord.custodyId} onChange={(event) => setOpeningRecord({ ...openingRecord, custodyId: event.target.value })}><option value="">Select cash ledger</option><option value="office">Office Cash Box</option><option value="home">Home Custody</option><option value="pool">Cash Pool</option></select></label>}<div className="opening-direction"><button type="button" className={openingRecord.direction === "TO_TAKE" ? "selected" : ""} onClick={() => setOpeningRecord({ ...openingRecord, direction: "TO_TAKE" })}><strong>To Take (+)</strong><small>Vendor owes you / cash in hand</small></button><button type="button" className={openingRecord.direction === "TO_PAY" ? "selected" : ""} onClick={() => setOpeningRecord({ ...openingRecord, direction: "TO_PAY" })}><strong>To Pay (−)</strong><small>You owe vendor / cash owed out</small></button></div><label>Amount (₹)<input type="number" min="0" step="0.01" placeholder="e.g. 5000, enter 0 to clear" value={openingRecord.amount} onChange={(event) => setOpeningRecord({ ...openingRecord, amount: event.target.value })} /></label><label>Opening date<input type="date" max={dateInputValue(new Date())} value={openingRecord.date} onChange={(event) => setOpeningRecord({ ...openingRecord, date: event.target.value })} /></label><label>Note<input value={openingRecord.note} onChange={(event) => setOpeningRecord({ ...openingRecord, note: event.target.value })} placeholder="Previous balance brought forward" /></label><aside className="opening-preview"><p className="eyebrow">Balance preview</p><dl><dt>Opening balance</dt><dd>{openingRecord.amount ? rupees(String(Math.round(Number(openingRecord.amount) * 100))) : "—"}</dd><dt>+ Transfers sent</dt><dd>—</dd><dt>− Cash received</dt><dd>—</dd><dt>= Current balance</dt><dd>{openingRecord.amount ? rupees(String((openingRecord.direction === "TO_TAKE" ? -1 : 1) * Math.round(Number(openingRecord.amount) * 100))) : "—"}</dd></dl></aside><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setRecordOpen(false)}>Cancel</button><button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Record opening"}</button></div></form> : <div className="empty-state"><h3>Use the existing exchange form</h3><a className="primary-button" href="#exchange">Open exchange form</a></div>}</section></div>}
       <section className="panel vendor-list-panel">
         <div className="list-toolbar"><label className="inline-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search name or phone" /></label><div className="filter-chips">{["All vendors", "Owes us", "We owe", "Disputed", "Settled"].map((item) => <button className={filter === item ? "selected" : ""} onClick={() => setFilter(item)} key={item}>{item}</button>)}</div><div className="view-toggle"><button className={view === "table" ? "selected" : ""} onClick={() => setView("table")} aria-label="Table view"><FileText size={16} /></button><button className={view === "grid" ? "selected" : ""} onClick={() => setView("grid")} aria-label="Grid view"><LayoutDashboard size={16} /></button></div></div>
         {loading ? <div className="list-skeleton"><div /><div /><div /></div> : !visible.length ? <EmptyState title={query || filter !== "All vendors" ? "No vendors match these filters" : "No vendor records in this ledger"} detail={query || filter !== "All vendors" ? "Clear the search or choose another balance filter." : "The connected ledger currently contains no vendor rows. Add a vendor or ask your administrator to import the vendor master."} action={query || filter !== "All vendors" ? undefined : "Add first vendor"} onAction={() => setAddOpen(true)} /> : view === "grid" ? (
@@ -378,7 +426,8 @@ function VendorLedger({ id }: { id: string }) {
             {tab === "Proofs" || tab === "Notes & disputes" ? <EmptyState title={tab === "Proofs" ? "No proofs attached" : "No dispute notes"} detail="Supporting files and notes will appear here when entries are recorded." /> : !rows.length ? <EmptyState title="No ledger entries yet" detail="Transfers and receipts for this vendor will appear here." action="New exchange" href="#exchange" /> : <div className="vendor-ledger-table"><div className="vendor-ledger-head"><span>Date / reference</span><span>Entry</span><span>Debit</span><span>Credit</span><span>Running balance</span></div>{rows.map((line: any) => {
               const isReversal = line.isReversal || line.state === "REVERSED";
               const isTransfer = line.type === "TRANSFER";
-              return <div className={`vendor-ledger-row ${isReversal ? "reversed-row" : ""}`} key={line.id}><div><strong>{line.type === "TRANSFER" ? line.utr || "Bank transfer" : line.receivedBy || "Cash received"}</strong><small>{new Date(line.date).toLocaleDateString("en-IN")} {line.reversesId && `· reverses ${line.reversesId}`}</small></div><span className={`entry-type ${isTransfer ? "transfer" : "receipt"}`}>{isReversal ? "Reversal" : isTransfer ? "Transfer" : "Receipt"}</span><strong>{isTransfer ? rupees(line.amountPaise) : "—"}</strong><strong>{isTransfer ? "—" : rupees(line.amountPaise)}</strong><strong>{describeRunning(line.runningPaise)}</strong></div>;
+              const isOpening = line.type === "OPENING";
+              return <div className={`vendor-ledger-row ${isReversal ? "reversed-row" : ""}`} key={line.id}><div><strong>{isOpening ? "Opening balance b/f" : line.type === "TRANSFER" ? line.utr || "Bank transfer" : line.receivedBy || "Cash received"}</strong><small>{new Date(line.date).toLocaleDateString("en-IN")} {line.note && `· ${line.note}`} {line.reversesId && `· reverses ${line.reversesId}`}</small></div><span className={`entry-type ${isTransfer ? "transfer" : "receipt"}`}>{isOpening ? "Opening" : isReversal ? "Reversal" : isTransfer ? "Transfer" : "Receipt"}</span><strong>{isOpening ? (BigInt(line.signedPaise) > 0n ? rupees(line.amountPaise) : "—") : isTransfer ? rupees(line.amountPaise) : "—"}</strong><strong>{isOpening ? (BigInt(line.signedPaise) < 0n ? rupees(line.amountPaise) : "—") : isTransfer ? "—" : rupees(line.amountPaise)}</strong><strong>{describeRunning(line.runningPaise)}</strong></div>;
             })}</div>}
           </section>
         </div>
@@ -977,7 +1026,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   ];
   const currentPage = vendorMatch ? { title: "Vendor ledger", eyebrow: "Vendors", detail: "Account activity and running balance" } : routePages[route] ?? { title: "Dashboard", eyebrow: "Overview", detail: "Your ledger position at a glance" };
   let content;
-  if (route === "vendors") content = <Vendors />;
+  if (route === "vendors") content = <Vendors userRole={user?.role} />;
   else if (route === "exchange") content = <ExchangeForm />;
   else if (vendorMatch) content = <VendorLedger id={vendorMatch[1]} />;
   else if (route === "custody") content = <CustodyPage />;

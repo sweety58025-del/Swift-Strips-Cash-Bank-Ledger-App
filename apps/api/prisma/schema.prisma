@@ -72,24 +72,36 @@ enum AdjustmentStatus {
   REJECTED
 }
 
+enum OpeningDirection {
+  TO_TAKE
+  TO_PAY
+}
+
+enum OpeningBalanceState {
+  ACTIVE
+  REVERSED
+  PENDING_APPROVAL
+}
+
 model User {
-  id           String   @id @default(cuid())
-  email        String   @unique
-  passwordHash String
-  name         String
-  role         Role
-  totpSecret   String?
-  totpEnabled  Boolean  @default(false)
-  active       Boolean  @default(true)
-  refreshToken String?
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
-  auditLogs    AuditLog[]
-  transfers    BankTransfer[]
-  receipts     CashReceipt[]
-  reversals    Reversal[]
-  recoveryCodes AuthRecoveryCode[]
+  id                   String                     @id @default(cuid())
+  email                String                     @unique
+  passwordHash         String
+  name                 String
+  role                 Role
+  totpSecret           String?
+  totpEnabled          Boolean                    @default(false)
+  active               Boolean                    @default(true)
+  refreshToken         String?
+  createdAt            DateTime                   @default(now())
+  updatedAt            DateTime                   @updatedAt
+  auditLogs            AuditLog[]
+  transfers            BankTransfer[]
+  receipts             CashReceipt[]
+  reversals            Reversal[]
+  recoveryCodes        AuthRecoveryCode[]
   handledResetRequests AuthPasswordResetRequest[]
+  openingBalances      OpeningBalance[]
 }
 
 model AuthRecoveryCode {
@@ -104,10 +116,10 @@ model AuthRecoveryCode {
 }
 
 model AuthLoginAttempt {
-  key            String   @id
-  failedAttempts Int      @default(0)
+  key            String    @id
+  failedAttempts Int       @default(0)
   lockedUntil    DateTime?
-  updatedAt      DateTime @updatedAt
+  updatedAt      DateTime  @updatedAt
 }
 
 model AuthPasswordResetRequest {
@@ -122,12 +134,12 @@ model AuthPasswordResetRequest {
 }
 
 model Vendor {
-  id              String       @id @default(cuid())
-  tallyLedgerName String?      @unique
+  id              String              @id @default(cuid())
+  tallyLedgerName String?             @unique
   displayName     String
   legalName       String?
-  phone           String?      @unique
-  gstin           String?      @unique
+  phone           String?             @unique
+  gstin           String?             @unique
   pan             String?
   rawGstin        String?
   rawPan          String?
@@ -137,21 +149,22 @@ model Vendor {
   pincode         String?
   country         String?
   placeOfSupply   String?
-  source          VendorSource @default(MANUAL)
+  source          VendorSource        @default(MANUAL)
   importedAt      DateTime?
-  reviewFlags     String[]     @default([])
-  status          VendorStatus @default(ACTIVE)
+  reviewFlags     String[]            @default([])
+  status          VendorStatus        @default(ACTIVE)
   notes           String?
-  createdAt       DateTime     @default(now())
-  updatedAt       DateTime     @updatedAt
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
   bankAccounts    VendorBankAccount[]
   aliases         VendorAlias[]
   transfers       BankTransfer[]
   receipts        CashReceipt[]
+  openingBalances OpeningBalance[]
 }
 
 model VendorBankAccount {
-  id                 String   @id @default(cuid())
+  id                 String         @id @default(cuid())
   vendorId           String
   label              String
   bankName           String
@@ -159,11 +172,11 @@ model VendorBankAccount {
   accountNoHash      String
   accountNoLast4     String
   ifsc               String
-  isDefault          Boolean  @default(false)
-  active             Boolean  @default(true)
-  createdAt          DateTime @default(now())
-  updatedAt          DateTime @updatedAt
-  vendor             Vendor   @relation(fields: [vendorId], references: [id])
+  isDefault          Boolean        @default(false)
+  active             Boolean        @default(true)
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+  vendor             Vendor         @relation(fields: [vendorId], references: [id])
   transfers          BankTransfer[]
 
   @@unique([vendorId, label])
@@ -180,43 +193,43 @@ model VendorAlias {
 }
 
 model BankAccount {
-  id        String   @id @default(cuid())
+  id        String         @id @default(cuid())
   name      String
   bankName  String
   accountNo String
-  active    Boolean  @default(true)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  active    Boolean        @default(true)
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
   transfers BankTransfer[]
 
   @@unique([bankName, accountNo])
 }
 
 model BankTransfer {
-  id             String   @id @default(cuid())
-  vendorId       String
+  id                  String             @id @default(cuid())
+  vendorId            String
   vendorBankAccountId String
-  bankAccountId  String
-  userId         String
-  date           DateTime
-  amountPaise    BigInt
-  utr            String
-  purpose        String
-  invoiceNo      String?
-  remarks        String?
-  proofUrl       String?
-  state          BankTransferStatus @default(POSTED)
-  isReversal     Boolean @default(false)
-  reversesId     String?
-  reverses       BankTransfer? @relation("TransferReversal", fields: [reversesId], references: [id])
-  reversedBy     BankTransfer[] @relation("TransferReversal")
-  idempotencyKey String @unique
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
-  vendor         Vendor @relation(fields: [vendorId], references: [id])
-  vendorBankAccount VendorBankAccount @relation(fields: [vendorBankAccountId], references: [id])
-  bankAccount    BankAccount @relation(fields: [bankAccountId], references: [id])
-  user           User @relation(fields: [userId], references: [id])
+  bankAccountId       String
+  userId              String
+  date                DateTime
+  amountPaise         BigInt
+  utr                 String
+  purpose             String
+  invoiceNo           String?
+  remarks             String?
+  proofUrl            String?
+  state               BankTransferStatus @default(POSTED)
+  isReversal          Boolean            @default(false)
+  reversesId          String?
+  reverses            BankTransfer?      @relation("TransferReversal", fields: [reversesId], references: [id])
+  reversedBy          BankTransfer[]     @relation("TransferReversal")
+  idempotencyKey      String             @unique
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+  vendor              Vendor             @relation(fields: [vendorId], references: [id])
+  vendorBankAccount   VendorBankAccount  @relation(fields: [vendorBankAccountId], references: [id])
+  bankAccount         BankAccount        @relation(fields: [bankAccountId], references: [id])
+  user                User               @relation(fields: [userId], references: [id])
 
   @@unique([bankAccountId, utr])
   @@index([vendorId, date])
@@ -224,7 +237,7 @@ model BankTransfer {
 }
 
 model CashReceipt {
-  id             String   @id @default(cuid())
+  id             String             @id @default(cuid())
   vendorId       String
   userId         String
   date           DateTime
@@ -233,73 +246,75 @@ model CashReceipt {
   purpose        String
   proofUrl       String?
   remarks        String?
-  state          CashReceiptStatus @default(PARTLY_DISTRIBUTED)
-  isReversal     Boolean @default(false)
+  state          CashReceiptStatus  @default(PARTLY_DISTRIBUTED)
+  isReversal     Boolean            @default(false)
   reversesId     String?
-  reverses       CashReceipt? @relation("ReceiptReversal", fields: [reversesId], references: [id])
-  reversedBy     CashReceipt[] @relation("ReceiptReversal")
-  idempotencyKey String @unique
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
-  vendor         Vendor @relation(fields: [vendorId], references: [id])
-  user           User @relation(fields: [userId], references: [id])
+  reverses       CashReceipt?       @relation("ReceiptReversal", fields: [reversesId], references: [id])
+  reversedBy     CashReceipt[]      @relation("ReceiptReversal")
+  idempotencyKey String             @unique
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  vendor         Vendor             @relation(fields: [vendorId], references: [id])
+  user           User               @relation(fields: [userId], references: [id])
   distributions  CashDistribution[]
 
   @@index([vendorId, date])
 }
 
 model CustodyAccount {
-  id            String   @id @default(cuid())
-  name          String   @unique
-  owner         String
-  kind          String
-  active        Boolean  @default(true)
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
-  entries       CustodyEntry[]
-  distributions CashDistribution[]
+  id              String             @id @default(cuid())
+  name            String             @unique
+  owner           String
+  kind            String
+  active          Boolean            @default(true)
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+  entries         CustodyEntry[]
+  distributions   CashDistribution[]
+  openingBalances OpeningBalance[]
 }
 
 model CashDistribution {
-  id             String   @id @default(cuid())
-  receiptId      String
-  custodyId      String
-  amountPaise    BigInt
-  date           DateTime
-  handedTo       String
+  id              String             @id @default(cuid())
+  receiptId       String
+  custodyId       String
+  amountPaise     BigInt
+  date            DateTime
+  handedTo        String
   acknowledgement String?
-  acknowledged   Boolean  @default(false)
-  state          DistributionStatus @default(PENDING_ACKNOWLEDGEMENT)
-  idempotencyKey String @unique
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
-  receipt        CashReceipt @relation(fields: [receiptId], references: [id])
-  custody        CustodyAccount @relation(fields: [custodyId], references: [id])
+  acknowledged    Boolean            @default(false)
+  state           DistributionStatus @default(PENDING_ACKNOWLEDGEMENT)
+  idempotencyKey  String             @unique
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+  receipt         CashReceipt        @relation(fields: [receiptId], references: [id])
+  custody         CustodyAccount     @relation(fields: [custodyId], references: [id])
+
   @@index([receiptId])
 }
 
 model CustodyEntry {
-  id           String   @id @default(cuid())
+  id           String         @id @default(cuid())
   custodyId    String
   direction    String
   amountPaise  BigInt
   reason       String
   linkedRecord String?
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
   custody      CustodyAccount @relation(fields: [custodyId], references: [id])
 }
 
 model Reversal {
-  id          String   @id @default(cuid())
+  id          String        @id @default(cuid())
   requesterId String
   reason      String
   state       ApprovalState @default(REQUESTED)
   entityType  String
   entityId    String
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  requester   User @relation(fields: [requesterId], references: [id])
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+  requester   User          @relation(fields: [requesterId], references: [id])
 }
 
 model Adjustment {
@@ -329,16 +344,40 @@ model Exchange {
 }
 
 model DayClose {
-  id             String        @id @default(cuid())
-  date           DateTime      @unique
-  status         DayCloseState @default(OPEN)
-  countedPaise   BigInt?
-  systemPaise    BigInt?
+  id              String        @id @default(cuid())
+  date            DateTime      @unique
+  status          DayCloseState @default(OPEN)
+  countedPaise    BigInt?
+  systemPaise     BigInt?
   differencePaise BigInt?
-  countedById    String?
+  countedById     String?
+  approvedById    String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+}
+
+model OpeningBalance {
+  id             String              @id @default(cuid())
+  vendorId       String?
+  custodyId      String?
+  direction      OpeningDirection
+  amountPaise    BigInt
+  asOfDate       DateTime
+  note           String?
+  state          OpeningBalanceState @default(ACTIVE)
+  reversesId     String?
+  reverses       OpeningBalance?     @relation("OpeningBalanceReversal", fields: [reversesId], references: [id])
+  reversedBy     OpeningBalance[]    @relation("OpeningBalanceReversal")
+  createdById    String
   approvedById   String?
-  createdAt      DateTime      @default(now())
-  updatedAt      DateTime      @updatedAt
+  idempotencyKey String              @unique
+  createdAt      DateTime            @default(now())
+  vendor         Vendor?             @relation(fields: [vendorId], references: [id], onDelete: Restrict)
+  custody        CustodyAccount?     @relation(fields: [custodyId], references: [id], onDelete: Restrict)
+  creator        User                @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([vendorId, state])
+  @@index([custodyId, state])
 }
 
 model AuditLog {
@@ -351,6 +390,7 @@ model AuditLog {
   afterJson  String?
   ip         String?
   timestamp  DateTime @default(now())
-  user       User? @relation(fields: [userId], references: [id])
+  user       User?    @relation(fields: [userId], references: [id])
+
   @@index([timestamp])
 }
