@@ -43,6 +43,28 @@ describe("server role permissions", () => {
     expect(response.status).toBe(400);
   });
 
+  it("validates manual vendor entries and unallocated cash splits", async () => {
+    const invalidEntry = await request(app).post("/vendor-entries").set("x-test-role", "ACCOUNTS").send({
+      vendorId: "vendor-a",
+      kind: "CASH_PAYMENT",
+      date: "2026-12-10",
+      amountPaise: 0,
+      idempotencyKey: "00000000-0000-4000-8000-000000000002",
+    });
+    const invalidSplit = await request(app).post("/cash-pool/split").set("x-test-role", "ACCOUNTS").send({
+      date: "2026-12-10",
+      allocations: [],
+      idempotencyKey: "00000000-0000-4000-8000-000000000003",
+    });
+    const forbiddenEntry = await request(app).post("/vendor-entries").set("x-test-role", "CEO").send({});
+    const forbiddenSplit = await request(app).post("/cash-pool/split").set("x-test-role", "CEO").send({});
+
+    expect(invalidEntry.status).toBe(400);
+    expect(invalidSplit.status).toBe(400);
+    expect(forbiddenEntry.status).toBe(403);
+    expect(forbiddenSplit.status).toBe(403);
+  });
+
   it("allows CEO to view, but refuses entry creation", async () => {
     const dashboard = await request(app).get("/dashboard/summary").set("x-test-role", "CEO");
     expect(dashboard.status).toBe(200);

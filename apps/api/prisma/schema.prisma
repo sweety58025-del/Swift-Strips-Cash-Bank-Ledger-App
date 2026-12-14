@@ -83,6 +83,16 @@ enum OpeningBalanceState {
   PENDING_APPROVAL
 }
 
+enum VendorLedgerEntryKind {
+  CASH_PAYMENT
+  VENDOR_BILL
+}
+
+enum VendorLedgerEntryState {
+  POSTED
+  REVERSED
+}
+
 model User {
   id                   String                     @id @default(cuid())
   email                String                     @unique
@@ -102,6 +112,7 @@ model User {
   recoveryCodes        AuthRecoveryCode[]
   handledResetRequests AuthPasswordResetRequest[]
   openingBalances      OpeningBalance[]
+  ledgerEntries        VendorLedgerEntry[]
 }
 
 model AuthRecoveryCode {
@@ -161,6 +172,7 @@ model Vendor {
   transfers       BankTransfer[]
   receipts        CashReceipt[]
   openingBalances OpeningBalance[]
+  ledgerEntries   VendorLedgerEntry[]
 }
 
 model VendorBankAccount {
@@ -272,6 +284,7 @@ model CustodyAccount {
   entries         CustodyEntry[]
   distributions   CashDistribution[]
   openingBalances OpeningBalance[]
+  ledgerEntries   VendorLedgerEntry[]
 }
 
 model CashDistribution {
@@ -304,6 +317,29 @@ model CustodyEntry {
   createdAt    DateTime       @default(now())
   updatedAt    DateTime       @updatedAt
   custody      CustodyAccount @relation(fields: [custodyId], references: [id])
+}
+
+model VendorLedgerEntry {
+  id             String                 @id @default(cuid())
+  vendorId       String
+  custodyId      String?
+  userId         String
+  kind           VendorLedgerEntryKind
+  state          VendorLedgerEntryState @default(POSTED)
+  amountPaise    BigInt
+  date           DateTime
+  reference      String?
+  note           String?
+  reversesId     String?
+  idempotencyKey String                 @unique
+  createdAt      DateTime               @default(now())
+  vendor         Vendor                 @relation(fields: [vendorId], references: [id], onDelete: Restrict)
+  custody        CustodyAccount?        @relation(fields: [custodyId], references: [id], onDelete: Restrict)
+  user           User                   @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([vendorId, date])
+  @@index([custodyId, date])
+  @@index([reversesId])
 }
 
 model Reversal {

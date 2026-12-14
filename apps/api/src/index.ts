@@ -593,17 +593,26 @@ app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (re
     SELECT v."id",v."displayName" AS name,
       COALESCE((SELECT CASE WHEN o."direction"='TO_TAKE' THEN -o."amountPaise" ELSE o."amountPaise" END FROM "OpeningBalance" o WHERE o."vendorId"=v."id" AND o."state"='ACTIVE' LIMIT 1),0)
       + COALESCE((SELECT SUM(r."amountPaise") FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
-      - COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0) AS net,
+      - COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0)
+      + COALESCE((SELECT SUM(CASE WHEN m."kind"='VENDOR_BILL' THEN m."amountPaise" ELSE -m."amountPaise" END) FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."state"='POSTED'),0) AS net,
       CASE WHEN
         COALESCE((SELECT CASE WHEN o."direction"='TO_TAKE' THEN -o."amountPaise" ELSE o."amountPaise" END FROM "OpeningBalance" o WHERE o."vendorId"=v."id" AND o."state"='ACTIVE' LIMIT 1),0)
         + COALESCE((SELECT SUM(r."amountPaise") FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
-        - COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0) < 0
-      THEN COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP-MIN(t."date")))/86400)::integer FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0)
+        - COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0)
+        + COALESCE((SELECT SUM(CASE WHEN m."kind"='VENDOR_BILL' THEN m."amountPaise" ELSE -m."amountPaise" END) FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."state"='POSTED'),0) < 0
+      THEN COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP-MIN(due."date")))/86400)::integer FROM (
+        SELECT t."date" FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false
+        UNION ALL SELECT m."date" FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."kind"='CASH_PAYMENT' AND m."state"='POSTED'
+      ) due),0)
       WHEN
         COALESCE((SELECT CASE WHEN o."direction"='TO_TAKE' THEN -o."amountPaise" ELSE o."amountPaise" END FROM "OpeningBalance" o WHERE o."vendorId"=v."id" AND o."state"='ACTIVE' LIMIT 1),0)
         + COALESCE((SELECT SUM(r."amountPaise") FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
-        - COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0) > 0
-      THEN COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP-MIN(r."date")))/86400)::integer FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
+        - COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0)
+        + COALESCE((SELECT SUM(CASE WHEN m."kind"='VENDOR_BILL' THEN m."amountPaise" ELSE -m."amountPaise" END) FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."state"='POSTED'),0) > 0
+      THEN COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP-MIN(due."date")))/86400)::integer FROM (
+        SELECT r."date" FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false
+        UNION ALL SELECT m."date" FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."kind"='VENDOR_BILL' AND m."state"='POSTED'
+      ) due),0)
       ELSE 0 END AS "pendingDays"
     FROM "Vendor" v
   `);
@@ -719,8 +728,14 @@ app.get("/vendors", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) =>
   const result = await pool.query(`
     SELECT v."id",v."displayName" AS name,v."phone",v."status",account."accountNoLast4",balance.net,
       COALESCE((SELECT CASE WHEN o."direction"='TO_TAKE' THEN -o."amountPaise" ELSE o."amountPaise" END FROM "OpeningBalance" o WHERE o."vendorId"=v."id" AND o."state"='ACTIVE' LIMIT 1),0) AS "openingPaise",
-      CASE WHEN balance.net < 0 THEN COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP-MIN(t."date")))/86400)::integer FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0)
-        WHEN balance.net > 0 THEN COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP-MIN(r."date")))/86400)::integer FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
+      CASE WHEN balance.net < 0 THEN COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP-MIN(pending."date")))/86400)::integer FROM (
+          SELECT t."date" FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false
+          UNION ALL SELECT m."date" FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."kind"='CASH_PAYMENT' AND m."state"='POSTED'
+        ) pending),0)
+        WHEN balance.net > 0 THEN COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP-MIN(pending."date")))/86400)::integer FROM (
+          SELECT r."date" FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false
+          UNION ALL SELECT m."date" FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."kind"='VENDOR_BILL' AND m."state"='POSTED'
+        ) pending),0)
         ELSE 0 END AS "pendingDays"
     FROM "Vendor" v
     LEFT JOIN LATERAL (
@@ -732,7 +747,8 @@ app.get("/vendors", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) =>
       SELECT
         COALESCE((SELECT CASE WHEN o."direction"='TO_TAKE' THEN -o."amountPaise" ELSE o."amountPaise" END FROM "OpeningBalance" o WHERE o."vendorId"=v."id" AND o."state"='ACTIVE' LIMIT 1),0)
         + COALESCE((SELECT SUM(r."amountPaise") FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
-        - COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0) AS net
+        - COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0)
+        + COALESCE((SELECT SUM(CASE WHEN m."kind"='VENDOR_BILL' THEN m."amountPaise" ELSE -m."amountPaise" END) FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."state"='POSTED'),0) AS net
     ) balance
     WHERE $1='' OR v."displayName" ILIKE '%'||$1||'%' OR v."phone" ILIKE '%'||$1||'%'
     ORDER BY v."displayName"
@@ -831,12 +847,15 @@ async function openingPreview(poolOrClient: pg.Pool | pg.PoolClient, vendorId: s
     `SELECT
       COALESCE((SELECT SUM("amountPaise") FROM "BankTransfer" WHERE "vendorId"=$1 AND "isReversal"=false AND "state"!='REVERSED'),0) AS transfers,
       COALESCE((SELECT SUM("amountPaise") FROM "CashReceipt" WHERE "vendorId"=$1 AND "isReversal"=false AND "state"!='REVERSED'),0) AS receipts,
+      COALESCE((SELECT SUM(CASE WHEN "kind"='CASH_PAYMENT' THEN "amountPaise" ELSE 0 END) FROM "VendorLedgerEntry" WHERE "vendorId"=$1 AND "state"='POSTED'),0) AS "cashPayments",
+      COALESCE((SELECT SUM(CASE WHEN "kind"='VENDOR_BILL' THEN "amountPaise" ELSE 0 END) FROM "VendorLedgerEntry" WHERE "vendorId"=$1 AND "state"='POSTED'),0) AS "vendorBills",
       (SELECT COUNT(*) FROM "BankTransfer" WHERE "vendorId"=$1 AND "isReversal"=false AND "state"!='REVERSED' AND "date"::date<$2::date)
-      + (SELECT COUNT(*) FROM "CashReceipt" WHERE "vendorId"=$1 AND "isReversal"=false AND "state"!='REVERSED' AND "date"::date<$2::date) AS "priorEntryCount"`,
+      + (SELECT COUNT(*) FROM "CashReceipt" WHERE "vendorId"=$1 AND "isReversal"=false AND "state"!='REVERSED' AND "date"::date<$2::date)
+      + (SELECT COUNT(*) FROM "VendorLedgerEntry" WHERE "vendorId"=$1 AND "state"='POSTED' AND "date"::date<$2::date) AS "priorEntryCount"`,
     [vendorId, asOfDate ?? (opening ? new Date(opening.asOfDate).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10))],
   )).rows[0];
   const signed = opening ? openingSignedPaise(opening.direction, BigInt(opening.amountPaise)) : 0n;
-  const current = signed + BigInt(totals.receipts) - BigInt(totals.transfers);
+  const current = signed + BigInt(totals.receipts) + BigInt(totals.vendorBills) - BigInt(totals.transfers) - BigInt(totals.cashPayments);
   return {
     active: opening ? {
       ...opening,
@@ -845,6 +864,8 @@ async function openingPreview(poolOrClient: pg.Pool | pg.PoolClient, vendorId: s
     } : null,
     transfersSentPaise: BigInt(totals.transfers).toString(),
     cashReceivedPaise: BigInt(totals.receipts).toString(),
+    cashPaidPaise: BigInt(totals.cashPayments).toString(),
+    vendorBillsPaise: BigInt(totals.vendorBills).toString(),
     currentBalancePaise: current.toString(),
     priorEntryCount: Number(totals.priorEntryCount),
   };
@@ -941,9 +962,11 @@ app.get("/vendors/:id/ledger", requireRole("OWNER", "CEO", "ACCOUNTS"), async (r
   if (!vendor) return res.status(404).json({ error: "Vendor not found" });
   const transfers = await pool.query(`SELECT "id","date","amountPaise","utr","purpose","state","isReversal","reversesId","createdAt" FROM "BankTransfer" WHERE "vendorId"=$1 ORDER BY "date","createdAt"`, [req.params.id]);
   const receipts = await pool.query(`SELECT "id","date","amountPaise","receivedBy","purpose","state","isReversal","reversesId","createdAt" FROM "CashReceipt" WHERE "vendorId"=$1 ORDER BY "date","createdAt"`, [req.params.id]);
+  const manualEntries = await pool.query(`SELECT "id","date","amountPaise","kind","state","reference","note","reversesId","createdAt" FROM "VendorLedgerEntry" WHERE "vendorId"=$1 ORDER BY "date","createdAt"`, [req.params.id]);
   const lines = [
     ...transfers.rows.map((row: any) => ({ ...row, amountPaise: BigInt(row.amountPaise).toString(), type: "TRANSFER" })),
     ...receipts.rows.map((row: any) => ({ ...row, amountPaise: BigInt(row.amountPaise).toString(), type: "RECEIPT" })),
+    ...manualEntries.rows.map((row: any) => ({ ...row, amountPaise: BigInt(row.amountPaise).toString(), type: row.kind })),
   ].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
   const opening = (await pool.query(`SELECT "id","direction","amountPaise","asOfDate","note" FROM "OpeningBalance" WHERE "vendorId"=$1 AND "state"='ACTIVE' LIMIT 1`, [req.params.id])).rows[0];
   const openingSigned = opening ? openingSignedPaise(opening.direction, BigInt(opening.amountPaise)) : 0n;
@@ -961,10 +984,27 @@ app.get("/vendors/:id/ledger", requireRole("OWNER", "CEO", "ACCOUNTS"), async (r
     statusText: describeVendorBalance(running),
   }] : [];
   const ledger = lines.map((line) => {
-    if (!line.isReversal && line.state !== "REVERSED") running += line.type === "TRANSFER" ? -BigInt(line.amountPaise) : BigInt(line.amountPaise);
+    if (!line.isReversal && line.state !== "REVERSED") {
+      running += line.type === "TRANSFER" || line.type === "CASH_PAYMENT" ? -BigInt(line.amountPaise) : BigInt(line.amountPaise);
+    }
     return { ...line, runningPaise: running.toString(), statusText: describeVendorBalance(running) };
   });
-  res.json({ vendor: { ...vendor, statusText: describeVendorBalance(running) }, lines: [...openingLine, ...ledger], runningPaise: running.toString() });
+  const allLines = [...openingLine, ...ledger];
+  const sumActive = (type: string) => lines
+    .filter((line) => line.type === type && line.state !== "REVERSED" && !line.isReversal)
+    .reduce((sum, line) => sum + BigInt(line.amountPaise), 0n);
+  res.json({
+    vendor: { ...vendor, statusText: describeVendorBalance(running) },
+    lines: allLines,
+    runningPaise: running.toString(),
+    summary: {
+      balancePaise: running.toString(),
+      cashPaidPaise: sumActive("CASH_PAYMENT").toString(),
+      bankPaidPaise: sumActive("TRANSFER").toString(),
+      vendorBillsPaise: sumActive("VENDOR_BILL").toString(),
+      cashReceivedPaise: sumActive("RECEIPT").toString(),
+    },
+  });
 });
 
 const transferSchema = z.object({ vendorId: z.string(), date: z.string(), amountPaise: z.number().int().positive(), utr: z.string().min(6), bankAccountId: z.string(), purpose: z.string().min(1), invoiceNo: z.string().optional(), idempotencyKey: z.string().uuid() });
@@ -1030,6 +1070,178 @@ app.post("/receipts", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   } finally { client.release(); }
 });
 
+const vendorEntrySchema = z.object({
+  vendorId: z.string().min(1),
+  kind: z.enum(["CASH_PAYMENT", "VENDOR_BILL"]),
+  date: z.string().refine(isValidDateInput, "Invalid date"),
+  amountPaise: z.number().int().positive(),
+  custodyId: z.string().min(1).optional(),
+  reference: z.string().trim().max(120).optional(),
+  note: z.string().trim().max(500).optional(),
+  idempotencyKey: z.string().uuid(),
+}).refine((entry) => entry.kind !== "CASH_PAYMENT" || Boolean(entry.custodyId), "Select a cash account for cash payments")
+  .refine((entry) => entry.kind !== "VENDOR_BILL" || !entry.custodyId, "Vendor bills cannot use a cash account");
+
+app.post("/vendor-entries", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
+  const parsed = vendorEntrySchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  const data = parsed.data;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const previous = await client.query(
+      `SELECT "id" FROM "VendorLedgerEntry" WHERE "idempotencyKey"=$1`,
+      [data.idempotencyKey],
+    );
+    if (previous.rowCount) {
+      await client.query("COMMIT");
+      return res.status(200).json({ id: previous.rows[0].id, replayed: true });
+    }
+    const vendor = await client.query(`SELECT "status" FROM "Vendor" WHERE "id"=$1`, [data.vendorId]);
+    if (!vendor.rowCount) throw new Error("Vendor not found");
+    if (data.kind === "CASH_PAYMENT") {
+      if (["DISPUTED", "BLOCKED"].includes(vendor.rows[0].status)) throw new Error("Vendor is disputed or blocked");
+      if (vendor.rows[0].status === "NEEDS_REVIEW") throw new Error("Vendor must be reviewed before payments");
+      const custody = await client.query(
+        `SELECT "id" FROM "CustodyAccount" WHERE "id"=$1 AND "active"=true`,
+        [data.custodyId],
+      );
+      if (!custody.rowCount) throw new Error("Cash account not found or inactive");
+    }
+    const id = `vendor-entry-${randomUUID()}`;
+    await client.query(`
+      INSERT INTO "VendorLedgerEntry" (
+        "id","vendorId","custodyId","userId","kind","state","amountPaise","date",
+        "reference","note","idempotencyKey","createdAt"
+      ) VALUES ($1,$2,$3,$4,$5,'POSTED',$6,$7::date,$8,$9,$10,CURRENT_TIMESTAMP)
+    `, [
+      id, data.vendorId, data.kind === "CASH_PAYMENT" ? data.custodyId : null,
+      req.user?.id ?? "seed-owner", data.kind, data.amountPaise, data.date,
+      data.reference || null, data.note || null, data.idempotencyKey,
+    ]);
+    if (data.kind === "CASH_PAYMENT") {
+      await client.query(`
+        INSERT INTO "CustodyEntry" (
+          "id","custodyId","direction","amountPaise","reason","linkedRecord","date","createdAt","updatedAt"
+        ) VALUES ($1,$2,'out',$3,'vendor-cash-payment',$4,$5::date,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+      `, [`entry-${randomUUID()}`, data.custodyId, data.amountPaise, id, data.date]);
+    }
+    await client.query(`
+      INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","afterJson","ip","timestamp")
+      VALUES ($1,$2,$3,'VendorLedgerEntry',$4,$5,$6,CURRENT_TIMESTAMP)
+    `, [
+      `audit-${randomUUID()}`, req.user?.id ?? null, `CREATE_${data.kind}`, id,
+      JSON.stringify(data), req.ip ?? null,
+    ]);
+    await client.query("COMMIT");
+    return res.status(201).json({ id });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    const message = error instanceof Error ? error.message : "Unable to save vendor entry";
+    return res.status(message.includes("duplicate") ? 409 : 400).json({ error: message });
+  } finally {
+    client.release();
+  }
+});
+
+const unallocatedSplitSchema = z.object({
+  date: z.string().refine(isValidDateInput, "Invalid date"),
+  idempotencyKey: z.string().uuid(),
+  allocations: z.array(z.object({
+    custodyId: z.string().min(1),
+    amountPaise: z.number().int().positive(),
+  })).min(1),
+}).refine((split) => new Set(split.allocations.map((row) => row.custodyId)).size === split.allocations.length, "Each cash account may appear only once");
+
+app.post("/cash-pool/split", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
+  const parsed = unallocatedSplitSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  const data = parsed.data;
+  const totalPaise = data.allocations.reduce((sum, row) => sum + BigInt(row.amountPaise), 0n);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('cash-pool-split'))`);
+    const previous = await client.query(
+      `SELECT "id" FROM "CashDistribution" WHERE "idempotencyKey" LIKE $1 LIMIT 1`,
+      [`${data.idempotencyKey}:%`],
+    );
+    if (previous.rowCount) {
+      await client.query("COMMIT");
+      return res.status(200).json({ replayed: true });
+    }
+    const custodyIds = data.allocations.map((row) => row.custodyId);
+    const custody = await client.query(
+      `SELECT "id" FROM "CustodyAccount" WHERE "id"=ANY($1::text[]) AND "active"=true`,
+      [custodyIds],
+    );
+    if (custody.rowCount !== custodyIds.length) throw new Error("A cash account was not found or is inactive");
+    const receipts = await client.query(`
+      SELECT r."id",r."amountPaise",r."date",
+        r."amountPaise"-COALESCE((SELECT SUM(d."amountPaise") FROM "CashDistribution" d WHERE d."receiptId"=r."id"),0) AS remaining
+      FROM "CashReceipt" r
+      WHERE r."state"!='REVERSED' AND r."amountPaise">COALESCE(
+        (SELECT SUM(d."amountPaise") FROM "CashDistribution" d WHERE d."receiptId"=r."id"),0
+      )
+      ORDER BY r."date",r."createdAt"
+      FOR UPDATE
+    `);
+    const availablePaise = receipts.rows.reduce((sum, row) => sum + BigInt(row.remaining), 0n);
+    if (totalPaise > availablePaise) throw new Error("Split amount exceeds unallocated cash available");
+    let receiptIndex = 0;
+    let receiptRemaining = receipts.rows.length ? BigInt(receipts.rows[0].remaining) : 0n;
+    let allocationIndex = 0;
+    let allocationRemaining = BigInt(data.allocations[0].amountPaise);
+    let distributionIndex = 0;
+    while (allocationIndex < data.allocations.length) {
+      while (receiptIndex < receipts.rows.length && receiptRemaining === 0n) {
+        receiptIndex += 1;
+        receiptRemaining = receiptIndex < receipts.rows.length ? BigInt(receipts.rows[receiptIndex].remaining) : 0n;
+      }
+      if (receiptIndex >= receipts.rows.length) throw new Error("Unable to allocate the requested cash amount");
+      const amount = receiptRemaining < allocationRemaining ? receiptRemaining : allocationRemaining;
+      const allocation = data.allocations[allocationIndex];
+      await client.query(`
+        INSERT INTO "CashDistribution" (
+          "id","receiptId","custodyId","amountPaise","date","handedTo","acknowledged","state",
+          "idempotencyKey","createdAt","updatedAt"
+        ) VALUES ($1,$2,$3,$4,$5::date,'Office cash split',false,'PENDING_ACKNOWLEDGEMENT',$6,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+      `, [
+        `dist-${randomUUID()}`, receipts.rows[receiptIndex].id, allocation.custodyId,
+        amount.toString(), data.date, `${data.idempotencyKey}:${distributionIndex}`,
+      ]);
+      receiptRemaining -= amount;
+      allocationRemaining -= amount;
+      distributionIndex += 1;
+      if (allocationRemaining === 0n) {
+        allocationIndex += 1;
+        if (allocationIndex < data.allocations.length) allocationRemaining = BigInt(data.allocations[allocationIndex].amountPaise);
+      }
+    }
+    await client.query(`
+      UPDATE "CashReceipt" r SET "state"=CASE
+        WHEN r."amountPaise"<=COALESCE((SELECT SUM(d."amountPaise") FROM "CashDistribution" d WHERE d."receiptId"=r."id"),0)
+        THEN 'FULLY_DISTRIBUTED'::"CashReceiptStatus" ELSE 'PARTLY_DISTRIBUTED'::"CashReceiptStatus" END
+      WHERE r."id" IN (SELECT DISTINCT "receiptId" FROM "CashDistribution" WHERE "idempotencyKey" LIKE $1)
+    `, [`${data.idempotencyKey}:%`]);
+    await client.query(`
+      INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","afterJson","ip","timestamp")
+      VALUES ($1,$2,'SPLIT_UNALLOCATED_CASH','CashDistribution',$3,$4,$5,CURRENT_TIMESTAMP)
+    `, [
+      `audit-${randomUUID()}`, req.user?.id ?? null, data.idempotencyKey,
+      JSON.stringify(data), req.ip ?? null,
+    ]);
+    await client.query("COMMIT");
+    return res.status(201).json({ allocatedPaise: totalPaise.toString(), distributionCount: distributionIndex });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    const message = error instanceof Error ? error.message : "Unable to split unallocated cash";
+    return res.status(400).json({ error: message });
+  } finally {
+    client.release();
+  }
+});
+
 const exchangeSchema = z.object({
   vendorId: z.string().min(1),
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((value) => {
@@ -1043,13 +1255,14 @@ const exchangeSchema = z.object({
   idempotencyKey: z.string().uuid(),
   receipt: z.object({
     amountPaise: z.number().int().positive(),
+    date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(isValidDateInput).optional(),
     receivedBy: z.string().trim().min(1),
     idempotencyKey: z.string().uuid(),
     distributions: z.array(z.object({
       custodyId: z.string().min(1),
       amountPaise: z.number().int().positive(),
       handedTo: z.string().trim().min(1),
-    })).min(1),
+    })).optional().default([]),
   }).optional(),
 });
 
@@ -1059,9 +1272,7 @@ app.post("/exchanges", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   const data = parsed.data;
   if (data.receipt) {
     try {
-      if (distributionRemainder(data.receipt.amountPaise, data.receipt.distributions.map((item) => item.amountPaise)) !== 0n) {
-        return res.status(400).json({ error: "Distributions must equal the receipt amount" });
-      }
+      distributionRemainder(data.receipt.amountPaise, data.receipt.distributions.map((item) => item.amountPaise));
     } catch (error) {
       return res.status(400).json({ error: error instanceof Error ? error.message : "Invalid receipt distribution" });
     }
@@ -1127,14 +1338,19 @@ app.post("/exchanges", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
     ]);
 
     if (data.receipt && receiptId) {
+      const remainder = distributionRemainder(
+        data.receipt.amountPaise,
+        data.receipt.distributions.map((item) => item.amountPaise),
+      );
       await client.query(`
         INSERT INTO "CashReceipt" (
           "id","vendorId","userId","date","amountPaise","receivedBy","purpose","state",
           "idempotencyKey","createdAt","updatedAt"
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,'FULLY_DISTRIBUTED',$8,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
       `, [
-        receiptId, data.vendorId, req.user?.id ?? "seed-owner", data.date,
-        data.receipt.amountPaise, data.receipt.receivedBy, data.purpose, data.receipt.idempotencyKey,
+        receiptId, data.vendorId, req.user?.id ?? "seed-owner", data.receipt.date ?? data.date,
+        data.receipt.amountPaise, data.receipt.receivedBy, data.purpose,
+        remainder === 0n ? "FULLY_DISTRIBUTED" : "PARTLY_DISTRIBUTED", data.receipt.idempotencyKey,
       ]);
       for (const distribution of data.receipt.distributions) {
         await client.query(`
@@ -1144,7 +1360,7 @@ app.post("/exchanges", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
           ) VALUES ($1,$2,$3,$4,$5,$6,false,'PENDING_ACKNOWLEDGEMENT',$7,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
         `, [
           `dist-${randomUUID()}`, receiptId, distribution.custodyId,
-          distribution.amountPaise, data.date, distribution.handedTo, randomUUID(),
+          distribution.amountPaise, data.receipt.date ?? data.date, distribution.handedTo, randomUUID(),
         ]);
       }
     }

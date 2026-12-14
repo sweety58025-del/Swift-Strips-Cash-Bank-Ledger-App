@@ -377,7 +377,7 @@ function Vendors({ userRole }: { userRole?: UserRole }) {
         initialVendorId={newlyCreatedVendorId}
         onClose={() => setRecordOpen(false)}
         onNewVendor={() => { setNewVendorFromOpening(true); setRecordOpen(false); setAddOpen(true); }}
-        onSaved={async () => { setRecordOpen(false); setSuccess("Opening balance saved."); await loadVendors(); }}
+        onSaved={async () => { setRecordOpen(false); setSuccess("Vendor transaction recorded."); await loadVendors(); }}
       />}
       <section className="panel vendor-list-panel">
         <div className="list-toolbar"><label className="inline-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search name or phone" /></label><div className="filter-chips">{["All vendors", "Owes us", "We owe", "Disputed", "Settled"].map((item) => <button className={filter === item ? "selected" : ""} onClick={() => setFilter(item)} key={item}>{item}</button>)}</div><div className="view-toggle"><button className={view === "table" ? "selected" : ""} onClick={() => setView("table")} aria-label="Table view"><FileText size={16} /></button><button className={view === "grid" ? "selected" : ""} onClick={() => setView("grid")} aria-label="Grid view"><LayoutDashboard size={16} /></button></div></div>
@@ -403,6 +403,8 @@ function OpeningBalanceModal({
   vendors,
   initialVendorId,
   initialAmount = "",
+  initialTab = "opening",
+  initialSingleKind = "BANK_PAYMENT",
   onClose,
   onNewVendor,
   onSaved,
@@ -410,15 +412,36 @@ function OpeningBalanceModal({
   vendors: Vendor[];
   initialVendorId: string;
   initialAmount?: string;
+  initialTab?: "single" | "swap" | "opening";
+  initialSingleKind?: "BANK_PAYMENT" | "CASH_RECEIPT" | "CASH_PAYMENT" | "VENDOR_BILL";
   onClose: () => void;
   onNewVendor?: () => void;
   onSaved: () => Promise<void>;
 }) {
-  const [tab, setTab] = useState<"single" | "swap" | "opening">("opening");
+  const [tab, setTab] = useState<"single" | "swap" | "opening">(initialTab);
   const [target, setTarget] = useState<"vendor" | "custody">("vendor");
   const [vendorId, setVendorId] = useState(initialVendorId);
   const [custodyId, setCustodyId] = useState("");
   const [accounts, setAccounts] = useState<Array<{ id: string; name: string; balancePaise: string }>>([]);
+  const [bankAccounts, setBankAccounts] = useState<Array<{ id: string; name: string; bankName: string; accountNoLast4: string }>>([]);
+  const [singleKind, setSingleKind] = useState(initialSingleKind);
+  const [singleDate, setSingleDate] = useState(dateInputValue(new Date()));
+  const [singleAmount, setSingleAmount] = useState("");
+  const [singleReference, setSingleReference] = useState("");
+  const [singleNote, setSingleNote] = useState("");
+  const [singleBankAccountId, setSingleBankAccountId] = useState("");
+  const [singleCustodyId, setSingleCustodyId] = useState("");
+  const [singleReceivedBy, setSingleReceivedBy] = useState("Accounts");
+  const [swapDate, setSwapDate] = useState(dateInputValue(new Date()));
+  const [swapReceiptDate, setSwapReceiptDate] = useState(dateInputValue(new Date()));
+  const [swapAmount, setSwapAmount] = useState("");
+  const [swapReceipt, setSwapReceipt] = useState("");
+  const [swapUtr, setSwapUtr] = useState("");
+  const [swapBankAccountId, setSwapBankAccountId] = useState("");
+  const [swapOffice, setSwapOffice] = useState("");
+  const [swapHome, setSwapHome] = useState("");
+  const [swapSplitEnabled, setSwapSplitEnabled] = useState(true);
+  const [swapNote, setSwapNote] = useState("Barter exchange");
   const [direction, setDirection] = useState<"TO_TAKE" | "TO_PAY">("TO_TAKE");
   const [amount, setAmount] = useState(initialAmount);
   const [asOfDate, setAsOfDate] = useState(dateInputValue(new Date()));
@@ -430,10 +453,12 @@ function OpeningBalanceModal({
   const [error, setError] = useState("");
 
   useEffect(() => {
-    api("/api/custody")
-      .then((data) => setAccounts(data.items))
-      .catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load cash ledgers"))
-      .finally(() => setLoadingAccounts(false));
+    void Promise.allSettled([api("/api/custody"), api("/api/bank-accounts")]).then(([custodyResult, bankResult]) => {
+      if (custodyResult.status === "fulfilled") setAccounts(custodyResult.value.items);
+      else setError(custodyResult.reason instanceof Error ? custodyResult.reason.message : "Unable to load cash ledgers");
+      if (bankResult.status === "fulfilled") setBankAccounts(bankResult.value.items);
+      else setError(bankResult.reason instanceof Error ? bankResult.reason.message : "Unable to load company bank accounts");
+    }).finally(() => setLoadingAccounts(false));
   }, []);
 
   useEffect(() => {
@@ -474,6 +499,123 @@ function OpeningBalanceModal({
     ? BigInt(matchingAccount.balancePaise) - activeSigned + (proposedSigned ?? activeSigned)
     : proposedSigned ?? 0n;
   const signedCurrent = target === "vendor" ? vendorCurrent : custodyCurrent;
+  const modalTitle = tab === "opening" ? "Opening Balance" : tab === "swap" ? "Barter Swap & Cash Split" : "Single Ledger Entry";
+  const singleAmountPaise = (() => {
+    try { return singleAmount ? amountToPaise(singleAmount) : 0; } catch { return 0; }
+  })();
+  const swapAmountPaise = (() => {
+    try { return swapAmount ? amountToPaise(swapAmount) : 0; } catch { return 0; }
+  })();
+  const swapReceiptPaise = (() => {
+    try { return swapReceipt ? amountToPaise(swapReceipt) : 0; } catch { return 0; }
+  })();
+  const swapOfficePaise = (() => {
+    try { return swapOffice ? amountToPaise(swapOffice) : 0; } catch { return 0; }
+  })();
+  const swapHomePaise = (() => {
+    try { return swapHome ? amountToPaise(swapHome) : 0; } catch { return 0; }
+  })();
+  const swapSplitTotal = swapOfficePaise + swapHomePaise;
+
+  async function submitSingle(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    if (!vendorId) { setError("Select a vendor."); return; }
+    if (singleAmountPaise <= 0) { setError("Enter a valid amount greater than zero."); return; }
+    setSaving(true);
+    try {
+      const idempotencyKey = crypto.randomUUID();
+      if (singleKind === "BANK_PAYMENT") {
+        if (!singleBankAccountId || singleReference.trim().length < 6) {
+          setError("Select a company bank account and enter a UTR with at least six characters.");
+          return;
+        }
+        await api("/api/exchanges", {
+          method: "POST",
+          body: JSON.stringify({
+            vendorId, date: singleDate, amountPaise: singleAmountPaise, utr: singleReference.trim(),
+            bankAccountId: singleBankAccountId, purpose: singleNote.trim() || "Vendor payment", idempotencyKey,
+          }),
+        });
+      } else if (singleKind === "CASH_RECEIPT") {
+        await api("/api/receipts", {
+          method: "POST",
+          body: JSON.stringify({
+            vendorId, date: singleDate, amountPaise: singleAmountPaise,
+            receivedBy: singleReceivedBy.trim() || "Accounts",
+            purpose: singleNote.trim() || "Cash received from vendor", idempotencyKey,
+          }),
+        });
+      } else {
+        await api("/api/vendor-entries", {
+          method: "POST",
+          body: JSON.stringify({
+            vendorId, kind: singleKind, date: singleDate, amountPaise: singleAmountPaise,
+            ...(singleKind === "CASH_PAYMENT" ? { custodyId: singleCustodyId } : {}),
+            reference: singleReference.trim() || undefined,
+            note: singleNote.trim() || undefined,
+            idempotencyKey,
+          }),
+        });
+      }
+      await onSaved();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to record vendor entry");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function submitSwap(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    if (!vendorId || !swapBankAccountId || swapAmountPaise <= 0 || swapUtr.trim().length < 6) {
+      setError("Select a vendor and bank account, enter a transfer amount, and provide a UTR with at least six characters.");
+      return;
+    }
+    if (swapReceipt && swapReceiptPaise <= 0) {
+      setError("Enter a valid cash received amount.");
+      return;
+    }
+    if (swapSplitEnabled && swapSplitTotal > swapReceiptPaise) {
+      setError("Cash distribution cannot exceed the cash received.");
+      return;
+    }
+    const officeAccount = accounts.find((account) => /office/i.test(account.name));
+    const homeAccount = accounts.find((account) => /home/i.test(account.name));
+    if (swapSplitEnabled && ((swapOfficePaise > 0 && !officeAccount) || (swapHomePaise > 0 && !homeAccount))) {
+      setError("Office or Home cash ledger is unavailable.");
+      return;
+    }
+    setSaving(true);
+    try {
+      await api("/api/exchanges", {
+        method: "POST",
+        body: JSON.stringify({
+          vendorId, date: swapDate, amountPaise: swapAmountPaise, utr: swapUtr.trim(),
+          bankAccountId: swapBankAccountId, purpose: swapNote.trim() || "Barter exchange",
+          idempotencyKey: crypto.randomUUID(),
+          ...(swapReceiptPaise > 0 ? {
+            receipt: {
+              amountPaise: swapReceiptPaise,
+              date: swapReceiptDate,
+              receivedBy: "Accounts",
+              idempotencyKey: crypto.randomUUID(),
+              distributions: swapSplitEnabled ? [
+                ...(officeAccount && swapOfficePaise > 0 ? [{ custodyId: officeAccount.id, amountPaise: swapOfficePaise, handedTo: "Office Custodian" }] : []),
+                ...(homeAccount && swapHomePaise > 0 ? [{ custodyId: homeAccount.id, amountPaise: swapHomePaise, handedTo: "Owner" }] : []),
+              ] : [],
+            },
+          } : {}),
+        }),
+      });
+      await onSaved();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to record barter exchange");
+    } finally {
+      setSaving(false);
+    }
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -508,7 +650,7 @@ function OpeningBalanceModal({
     <div className="modal-backdrop" role="presentation">
       <section className="modal-panel opening-balance-modal" role="dialog" aria-modal="true" aria-labelledby="record-opening-title">
         <div className="panel-heading">
-          <div><p className="eyebrow">Record Vendor Transaction</p><h2 id="record-opening-title">Opening Balance</h2></div>
+          <div><p className="eyebrow">Record Vendor Transaction</p><h2 id="record-opening-title">{modalTitle}</h2></div>
           <button className="icon-button" type="button" aria-label="Close" onClick={onClose}><X size={18} /></button>
         </div>
         <div className="ledger-tabs">
@@ -516,11 +658,43 @@ function OpeningBalanceModal({
           <button type="button" className={tab === "swap" ? "active" : ""} onClick={() => setTab("swap")}>Barter Swap & Cash Split</button>
           <button type="button" className={tab === "opening" ? "active" : ""} onClick={() => setTab("opening")}>Opening Balance</button>
         </div>
-        {tab !== "opening" ? (
-          <div className="opening-tab-link">
-            <p>{tab === "single" ? "Record a bank transfer or cash receipt in the existing ledger form." : "Record a linked transfer and receipt in the exchange form."}</p>
-            <a className="primary-button" href="#exchange" onClick={onClose}>Open existing form</a>
-          </div>
+        {tab === "single" ? (
+          <form className="opening-modal-form" onSubmit={submitSingle}>
+            <label>Vendor<select aria-label="Vendor" value={vendorId} onChange={(event) => setVendorId(event.target.value)} required><option value="">Select vendor</option>{vendors.map((vendor) => <option value={vendor.id} key={vendor.id}>{vendor.name}</option>)}</select></label>
+            <label>Entry type<select aria-label="Entry type" value={singleKind} onChange={(event) => setSingleKind(event.target.value as typeof singleKind)}><option value="BANK_PAYMENT">Bank payment to vendor</option><option value="CASH_RECEIPT">Cash received from vendor</option><option value="CASH_PAYMENT">Cash payment to vendor</option><option value="VENDOR_BILL">Vendor bill / value owed</option></select></label>
+            <label>Date<input type="date" value={singleDate} onChange={(event) => setSingleDate(event.target.value)} required /></label>
+            <label>Amount (₹)<input aria-label="Amount (₹)" inputMode="decimal" value={singleAmount} onChange={(event) => setSingleAmount(event.target.value)} placeholder="e.g. 5000.00" required /></label>
+            {singleKind === "BANK_PAYMENT" && <label>Company bank account<select value={singleBankAccountId} onChange={(event) => setSingleBankAccountId(event.target.value)} required><option value="">{loadingAccounts ? "Loading bank accounts…" : "Select bank account"}</option>{bankAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {account.bankName} •••• {account.accountNoLast4}</option>)}</select></label>}
+            {singleKind === "CASH_PAYMENT" && <label>Cash paid from<select value={singleCustodyId} onChange={(event) => setSingleCustodyId(event.target.value)} required><option value="">Select cash ledger</option>{accounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></label>}
+            {singleKind === "CASH_RECEIPT" && <label>Received by<input value={singleReceivedBy} onChange={(event) => setSingleReceivedBy(event.target.value)} required /></label>}
+            {(singleKind === "BANK_PAYMENT" || singleKind === "VENDOR_BILL") && <label>{singleKind === "BANK_PAYMENT" ? "UTR / reference" : "Bill reference"}<input aria-label={singleKind === "BANK_PAYMENT" ? "UTR / reference" : "Bill reference"} value={singleReference} onChange={(event) => setSingleReference(event.target.value)} required={singleKind === "BANK_PAYMENT"} /></label>}
+            {singleKind === "CASH_PAYMENT" && <label>Receipt / reference<input value={singleReference} onChange={(event) => setSingleReference(event.target.value)} /></label>}
+            <label className="opening-note">Note / purpose<input value={singleNote} onChange={(event) => setSingleNote(event.target.value)} placeholder="Optional details" /></label>
+            {error && <p className="opening-error" role="alert">{error}</p>}
+            <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Record ledger entry"}</button></div>
+          </form>
+        ) : tab === "swap" ? (
+          <form className="opening-modal-form" onSubmit={submitSwap}>
+            <p className="opening-intro">Link the bank payment and cash received as one barter exchange. Cash may be split now or left unallocated for later.</p>
+            <label>Vendor<select value={vendorId} onChange={(event) => setVendorId(event.target.value)} required><option value="">Select vendor</option>{vendors.map((vendor) => <option value={vendor.id} key={vendor.id}>{vendor.name}</option>)}</select></label>
+            <label>Company bank account<select value={swapBankAccountId} onChange={(event) => setSwapBankAccountId(event.target.value)} required><option value="">{loadingAccounts ? "Loading bank accounts…" : "Select bank account"}</option>{bankAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {account.bankName} •••• {account.accountNoLast4}</option>)}</select></label>
+            <label>Date paid to vendor<input type="date" value={swapDate} onChange={(event) => setSwapDate(event.target.value)} required /></label>
+            <label>Paid to vendor (₹)<input inputMode="decimal" value={swapAmount} onChange={(event) => setSwapAmount(event.target.value)} placeholder="e.g. 5000.00" required /></label>
+            <label>UTR / bank reference<input value={swapUtr} onChange={(event) => setSwapUtr(event.target.value)} required /></label>
+            <label>Date cash received<input type="date" value={swapReceiptDate} onChange={(event) => setSwapReceiptDate(event.target.value)} required /></label>
+            <label>Cash received (₹)<input inputMode="decimal" value={swapReceipt} onChange={(event) => setSwapReceipt(event.target.value)} placeholder="Optional" /></label>
+            <label>Purpose / note<input value={swapNote} onChange={(event) => setSwapNote(event.target.value)} /></label>
+            {swapReceiptPaise > 0 && <>
+              <label className="opening-checkbox"><input type="checkbox" checked={swapSplitEnabled} onChange={(event) => setSwapSplitEnabled(event.target.checked)} /> Split cash into Office / Home now</label>
+              {swapSplitEnabled && <>
+                <label>Office split (₹)<input inputMode="decimal" value={swapOffice} onChange={(event) => setSwapOffice(event.target.value)} /></label>
+                <label>Home split (₹)<input inputMode="decimal" value={swapHome} onChange={(event) => setSwapHome(event.target.value)} /></label>
+                <p className="opening-intro">Allocated {rupees(String(swapSplitTotal))} of {rupees(String(swapReceiptPaise))} · {rupees(String(swapReceiptPaise - swapSplitTotal))} remains unallocated.</p>
+              </>}
+            </>}
+            {error && <p className="opening-error" role="alert">{error}</p>}
+            <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Save barter exchange"}</button></div>
+          </form>
         ) : (
           <form className="opening-modal-form" onSubmit={submit}>
             <p className="opening-intro">Set an opening balance with date for a vendor or cash ledger. It automatically adjusts against all payments made and payments received.</p>
@@ -596,11 +770,12 @@ function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
   const [error, setError] = useState("");
   const [tab, setTab] = useState("Ledger");
   const [openingDialog, setOpeningDialog] = useState<"set" | "clear" | null>(null);
+  const [recordDialog, setRecordDialog] = useState<"payment" | "cash" | "entry" | null>(null);
   const [refresh, setRefresh] = useState(0);
   useEffect(() => { setLedger(undefined); setError(""); api(`/api/vendors/${id}/ledger`).then(setLedger).catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load ledger")); }, [id, refresh]);
   if (error) return <main className="workspace-main"><section className="panel error-state" role="alert"><h2>Could not load vendor ledger</h2><p>{error}</p><button className="secondary-button" onClick={() => location.reload()}>Retry</button></section></main>;
   if (!ledger) return <main className="workspace-main"><div className="panel skeleton-card" /></main>;
-  const rows = ledger.lines.filter((line: any) => tab === "Ledger" || (tab === "Transfers" && line.type === "TRANSFER") || (tab === "Receipts" && line.type === "RECEIPT"));
+  const rows = ledger.lines.filter((line: any) => tab === "Ledger" || (tab === "Transfers" && line.type === "TRANSFER") || (tab === "Receipts" && line.type === "RECEIPT") || (tab === "Manual entries" && ["CASH_PAYMENT", "VENDOR_BILL"].includes(line.type)));
   const openingLine = ledger.lines.find((line: any) => line.type === "OPENING");
   const vendorForOpeningModal: Vendor = {
     id,
@@ -613,18 +788,30 @@ function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
   };
   return (
     <main className="workspace-main vendor-detail-page">
-      <header className="page-heading"><div><p className="eyebrow"><a href="#vendors">Vendors</a> / Ledger</p><h1>{ledger.vendor.name}</h1><p>{ledger.vendor.phone ?? "Contact not provided"} · {ledger.vendor.bankName ?? "Bank details not provided"}</p></div><div className="page-actions"><button className="secondary-button"><ArrowUpRight size={15} /> Record transfer</button><button className="secondary-button"><ArrowDownLeft size={15} /> Record cash</button><a className="primary-button" href="#exchange"><Plus size={16} /> New exchange</a></div></header>
+      <header className="page-heading"><div><p className="eyebrow"><a href="#vendors">Vendors</a> / Ledger</p><h1>{ledger.vendor.name}</h1><p>{ledger.vendor.phone ?? "Contact not provided"} · {ledger.vendor.bankName ?? "Bank details not provided"}</p></div><div className="page-actions">{userRole !== "CEO" && <><button className="secondary-button" type="button" onClick={() => setRecordDialog("payment")}><ArrowUpRight size={15} /> Record payment</button><button className="secondary-button" type="button" onClick={() => setRecordDialog("cash")}><ArrowDownLeft size={15} /> Record cash</button></>}<a className="primary-button" href="#exchange"><Plus size={16} /> New exchange</a></div></header>
       <div className="vendor-detail-grid">
         <div className="vendor-ledger-column">
+          <section className="vendor-accounting-summary" aria-label="Vendor ledger summary">
+            <article><span>Vendor balance</span><strong>{rupees(ledger.summary.balancePaise)}</strong><small>{ledger.vendor.statusText}</small></article>
+            <article><span>Bank paid</span><strong>{rupees(ledger.summary.bankPaidPaise)}</strong><small>Transfers to vendor</small></article>
+            <article><span>Cash paid</span><strong>{rupees(ledger.summary.cashPaidPaise)}</strong><small>Cash payments</small></article>
+            <article><span>Vendor bills</span><strong>{rupees(ledger.summary.vendorBillsPaise)}</strong><small>Value owed to vendor</small></article>
+            <article><span>Cash received</span><strong>{rupees(ledger.summary.cashReceivedPaise)}</strong><small>Receipts from vendor</small></article>
+          </section>
           <section className="panel opening-balance-card"><div><p className="eyebrow">Opening balance</p>{openingLine ? <><strong>{openingLine.direction === "TO_TAKE" ? "Vendor owes you" : "You owe vendor"} {rupees(openingLine.amountPaise)}</strong><small>{new Date(openingLine.date).toLocaleDateString("en-IN")} {openingLine.note ? `· ${openingLine.note}` : ""}</small></> : <strong>No opening balance set</strong>}</div>{userRole !== "CEO" && <div className="opening-card-actions"><button className="secondary-button" type="button" onClick={() => setOpeningDialog("set")}>{openingLine ? "Change" : "Set"}</button>{openingLine && <button className="text-button" type="button" onClick={() => setOpeningDialog("clear")}>Clear</button>}</div>}</section>
           <section className="vendor-summary-panel panel"><div><span className="eyebrow">Current vendor position</span><strong className="vendor-balance-text">{ledger.vendor.statusText}</strong></div><div className="vendor-summary-actions"><span className={`status-chip ${ledger.vendor.status.toLowerCase()}`}>{ledger.vendor.status.toLowerCase()}</span><button className="icon-button" aria-label="More vendor actions"><MoreHorizontal size={18} /></button></div></section>
           <section className="panel ledger-data-panel">
-            <div className="ledger-tabs">{["Ledger", "Transfers", "Receipts", "Proofs", "Notes & disputes"].map((item) => <button className={tab === item ? "active" : ""} key={item} onClick={() => setTab(item)}>{item}</button>)}</div>
+            <div className="ledger-tabs">{["Ledger", "Transfers", "Receipts", "Manual entries", "Proofs", "Notes & disputes"].map((item) => <button className={tab === item ? "active" : ""} key={item} onClick={() => setTab(item)}>{item}</button>)}</div>
             {tab === "Proofs" || tab === "Notes & disputes" ? <EmptyState title={tab === "Proofs" ? "No proofs attached" : "No dispute notes"} detail="Supporting files and notes will appear here when entries are recorded." /> : !rows.length ? <EmptyState title="No ledger entries yet" detail="Transfers and receipts for this vendor will appear here." action="New exchange" href="#exchange" /> : <div className="vendor-ledger-table"><div className="vendor-ledger-head"><span>Date / reference</span><span>Entry</span><span>Debit</span><span>Credit</span><span>Running balance</span></div>{rows.map((line: any) => {
               const isReversal = line.isReversal || line.state === "REVERSED";
               const isTransfer = line.type === "TRANSFER";
+              const isCashPayment = line.type === "CASH_PAYMENT";
               const isOpening = line.type === "OPENING";
-              return <div className={`vendor-ledger-row ${isReversal ? "reversed-row" : ""}`} key={line.id}><div><strong>{isOpening ? "Opening balance b/f" : line.type === "TRANSFER" ? line.utr || "Bank transfer" : line.receivedBy || "Cash received"}</strong><small>{new Date(line.date).toLocaleDateString("en-IN")} {line.note && `· ${line.note}`} {line.reversesId && `· reverses ${line.reversesId}`}</small></div><span className={`entry-type ${isTransfer ? "transfer" : "receipt"}`}>{isOpening ? "Opening" : isReversal ? "Reversal" : isTransfer ? "Transfer" : "Receipt"}</span><strong>{isOpening ? (BigInt(line.signedPaise) > 0n ? rupees(line.amountPaise) : "—") : isTransfer ? rupees(line.amountPaise) : "—"}</strong><strong>{isOpening ? (BigInt(line.signedPaise) < 0n ? rupees(line.amountPaise) : "—") : isTransfer ? "—" : rupees(line.amountPaise)}</strong><strong>{describeRunning(line.runningPaise)}</strong></div>;
+              const isDebit = isTransfer || isCashPayment || (isOpening && BigInt(line.signedPaise) > 0n);
+              const isCredit = line.type === "RECEIPT" || line.type === "VENDOR_BILL" || (isOpening && BigInt(line.signedPaise) < 0n);
+              const label = isOpening ? "Opening balance b/f" : line.type === "TRANSFER" ? line.utr || "Bank transfer" : line.type === "RECEIPT" ? line.receivedBy || "Cash received" : line.reference || (isCashPayment ? "Cash paid to vendor" : "Vendor bill");
+              const entryType = isOpening ? "Opening" : isReversal ? "Reversal" : isTransfer ? "Transfer" : isCashPayment ? "Cash payment" : line.type === "VENDOR_BILL" ? "Vendor bill" : "Receipt";
+              return <div className={`vendor-ledger-row ${isReversal ? "reversed-row" : ""}`} key={line.id}><div><strong>{label}</strong><small>{new Date(line.date).toLocaleDateString("en-IN")} {line.note && `· ${line.note}`} {line.reversesId && `· reverses ${line.reversesId}`}</small></div><span className={`entry-type ${isDebit ? "transfer" : "receipt"}`}>{entryType}</span><strong>{isDebit ? rupees(line.amountPaise) : "—"}</strong><strong>{isCredit ? rupees(line.amountPaise) : "—"}</strong><strong>{describeRunning(line.runningPaise)}</strong></div>;
             })}</div>}
           </section>
         </div>
@@ -640,6 +827,14 @@ function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
         initialAmount={openingDialog === "clear" ? "0" : ""}
         onClose={() => setOpeningDialog(null)}
         onSaved={async () => { setOpeningDialog(null); setRefresh((value) => value + 1); }}
+      />}
+      {recordDialog && <OpeningBalanceModal
+        vendors={[vendorForOpeningModal]}
+        initialVendorId={id}
+        initialTab="single"
+        initialSingleKind={recordDialog === "payment" ? "BANK_PAYMENT" : "CASH_RECEIPT"}
+        onClose={() => setRecordDialog(null)}
+        onSaved={async () => { setRecordDialog(null); setRefresh((value) => value + 1); }}
       />}
     </main>
   );
@@ -887,18 +1082,20 @@ function CustodyPage({ cashRegister = false, userRole }: { cashRegister?: boolea
       <section id="custody-ledger-history" className="panel table-panel"><div className="list-toolbar"><PanelTitle eyebrow="Cash distribution ledger" title="Cash activity" /><div className="panel-actions"><label>Cash ledger<select aria-label="Filter cash ledger by account" value={selectedAccount} onChange={(event) => setSelectedAccount(event.target.value)}><option value="">All ledgers</option>{accounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></label><button className="secondary-button" type="button" onClick={exportEntries} disabled={!visibleEntries.length}>Download CSV</button></div></div>
         {!visibleEntries.length ? <EmptyState title="No cash activity recorded" detail="Acknowledged distributions and other cash ledger movements will appear here." /> : <div className="vendor-table-wrap"><table className="data-table"><thead><tr><th>Date</th><th>Cash ledger</th><th>Movement</th><th>Amount</th><th>Entry / recipient</th><th>Status</th><th /></tr></thead><tbody>{visibleEntries.map((entry) => <tr key={entry.id}><td>{new Date(entry.date).toLocaleDateString("en-IN")}</td><td>{entry.custodyName}</td><td><span className={`entry-type ${entry.direction === "in" ? "receipt" : "transfer"}`}>{entry.direction === "in" ? "Cash in" : "Cash out"}</span></td><td className="amount-cell">{rupees(entry.amountPaise)}</td><td><strong>{entry.handedTo ?? entry.reason.replaceAll("_", " ")}</strong><small>{entry.acknowledgement ?? entry.reference ?? "—"}</small></td><td><span className="status-pill">{entry.state.replaceAll("_", " ").toLowerCase()}</span></td><td>{entry.state === "PENDING_ACKNOWLEDGEMENT" && entry.reason === "distribution" ? <button className="text-button" type="button" disabled={acknowledging === entry.id} onClick={() => void acknowledge(entry)}>{acknowledging === entry.id ? "Saving…" : "Acknowledge"}</button> : "—"}</td></tr>)}</tbody></table></div>}
       </section>
-      {transferOpen && <CashDistributionTransferModal accounts={accounts} userRole={userRole} onClose={() => setTransferOpen(false)} onSaved={async () => { setTransferOpen(false); setMessage("Cash transfer recorded."); await loadCustody(); }} />}
+      {transferOpen && <CashDistributionTransferModal accounts={accounts} unallocatedPaise={summary?.unallocatedPaise ?? "0"} userRole={userRole} onClose={() => setTransferOpen(false)} onSaved={async () => { setTransferOpen(false); setMessage("Cash ledger updated."); await loadCustody(); }} />}
     </main>
   );
 }
 
 function CashDistributionTransferModal({
   accounts,
+  unallocatedPaise,
   userRole,
   onClose,
   onSaved,
 }: {
   accounts: Array<{ id: string; name: string; balancePaise: string }>;
+  unallocatedPaise: string;
   userRole?: UserRole;
   onClose: () => void;
   onSaved: () => Promise<void>;
@@ -910,6 +1107,8 @@ function CashDistributionTransferModal({
   const [amount, setAmount] = useState("");
   const [date, setDate] = useState(dateInputValue(new Date()));
   const [note, setNote] = useState("");
+  const [officeSplit, setOfficeSplit] = useState("");
+  const [homeSplit, setHomeSplit] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const source = direction === "home-office" ? home : office;
@@ -917,6 +1116,14 @@ function CashDistributionTransferModal({
   const amountPaise = (() => {
     try { return amount === "" ? 0 : amountToPaise(amount); } catch { return 0; }
   })();
+  const officeSplitPaise = (() => {
+    try { return officeSplit === "" ? 0 : amountToPaise(officeSplit); } catch { return 0; }
+  })();
+  const homeSplitPaise = (() => {
+    try { return homeSplit === "" ? 0 : amountToPaise(homeSplit); } catch { return 0; }
+  })();
+  const splitTotal = officeSplitPaise + homeSplitPaise;
+  const splitRemaining = BigInt(unallocatedPaise) - BigInt(splitTotal);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -925,6 +1132,7 @@ function CashDistributionTransferModal({
       setError("Office and Home cash ledgers must both be available before recording a transfer.");
       return;
     }
+
     if (!amount || amountPaise <= 0) {
       setError("Enter a transfer amount greater than zero.");
       return;
@@ -954,13 +1162,55 @@ function CashDistributionTransferModal({
     }
   }
 
+  async function submitSplit(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    if (splitTotal <= 0) {
+      setError("Enter an amount to allocate to Office or Home.");
+      return;
+    }
+    if (splitRemaining < 0n) {
+      setError("The split exceeds the unallocated cash pool.");
+      return;
+    }
+    if ((officeSplitPaise > 0 && !office) || (homeSplitPaise > 0 && !home)) {
+      setError("The selected Office or Home cash ledger is unavailable.");
+      return;
+    }
+    const allocations = [
+      ...(office && officeSplitPaise > 0 ? [{ custodyId: office.id, amountPaise: officeSplitPaise }] : []),
+      ...(home && homeSplitPaise > 0 ? [{ custodyId: home.id, amountPaise: homeSplitPaise }] : []),
+    ];
+    setSaving(true);
+    try {
+      await api("/api/cash-pool/split", {
+        method: "POST",
+        body: JSON.stringify({ date, allocations, idempotencyKey: crypto.randomUUID() }),
+      });
+      await onSaved();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to split unallocated cash");
+    } finally {
+      setSaving(false);
+    }
+  }
+
   return (
     <div className="modal-backdrop" role="presentation">
       <section className="modal-panel cash-transfer-modal" role="dialog" aria-modal="true" aria-labelledby="cash-transfer-title">
         <div className="panel-heading"><h2 id="cash-transfer-title">Cash Distribution &amp; Transfers</h2><button className="icon-button" type="button" aria-label="Close" onClick={onClose}><X size={18} /></button></div>
         <div className="ledger-tabs"><button type="button" className={tab === "split" ? "active" : ""} onClick={() => setTab("split")}>Split Unallocated Pool</button><button type="button" className={tab === "transfer" ? "active" : ""} onClick={() => setTab("transfer")}>⇄ Transfer: Office ↔ Home</button></div>
         {tab === "split" ? (
-          <div className="opening-tab-link"><p>Distribute unallocated cash to Office or Home using the existing exchange distribution flow.</p><a className="primary-button" href="#exchange" onClick={onClose}>Open distribution form</a></div>
+          <form className="cash-transfer-form" onSubmit={submitSplit}>
+            <p className="cash-transfer-intro">Allocate existing unallocated receipts to Office or Home. The receipt ledger and cash destinations are updated together.</p>
+            <aside className="cash-transfer-preview"><p>Available unallocated pool</p><strong>{rupees(unallocatedPaise)}</strong></aside>
+            <label>Allocate to Office (₹)<input inputMode="decimal" value={officeSplit} onChange={(event) => setOfficeSplit(event.target.value)} placeholder="0.00" /></label>
+            <label>Allocate to Home (₹)<input inputMode="decimal" value={homeSplit} onChange={(event) => setHomeSplit(event.target.value)} placeholder="0.00" /></label>
+            <label>Date Cash Distributed<input type="date" max={dateInputValue(new Date())} value={date} onChange={(event) => setDate(event.target.value)} /></label>
+            <aside className={`cash-transfer-preview ${splitRemaining < 0n ? "invalid" : ""}`}><p>Allocation preview</p><ol><li>Total to allocate <b>{rupees(String(splitTotal))}</b></li><li>Remaining unallocated <b>{rupees(String(splitRemaining > 0n ? splitRemaining : 0n))}</b></li></ol></aside>
+            {error && <p className="opening-error" role="alert">{error}</p>}
+            <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit" disabled={saving || userRole === "CEO" || BigInt(unallocatedPaise) <= 0n || splitTotal <= 0 || splitRemaining < 0n}>{saving ? "Saving…" : "Allocate cash"}</button></div>
+          </form>
         ) : (
           <form className="cash-transfer-form" onSubmit={submit}>
             <p className="cash-transfer-intro">Move already-distributed cash between Home and Office. Both books are updated automatically—recorded as paid out in the source ledger and received in the destination ledger.</p>

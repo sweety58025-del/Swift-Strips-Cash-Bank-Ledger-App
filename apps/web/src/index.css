@@ -626,3 +626,13 @@ body { background: var(--canvas); color: var(--ink); }
 .cash-transfer-preview b{position:absolute;right:0;font-variant-numeric:tabular-nums}
 .cash-out{color:#c45c0a}.cash-in{color:#14834b}
 @media(max-width:700px){.opening-balance-modal>.panel-heading,.opening-balance-modal>.ledger-tabs,.opening-modal-form,.cash-transfer-modal>.panel-heading,.cash-transfer-modal>.ledger-tabs,.cash-transfer-form{padding-inline:14px}.cash-transfer-form{grid-template-columns:1fr}.cash-transfer-intro,.cash-transfer-directions,.cash-transfer-note,.cash-transfer-preview,.cash-transfer-form>.opening-error,.cash-transfer-form>.modal-actions{grid-column:1}.cash-transfer-directions{grid-template-columns:1fr}.opening-modal-form>label,.opening-modal-form>.opening-new-vendor,.opening-intro,.opening-type-label,.opening-preview,.opening-warning,.opening-error,.opening-modal-form>.modal-actions{grid-column:1}}
+.vendor-accounting-summary{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:9px}
+.vendor-accounting-summary article{display:grid;gap:6px;min-width:0;padding:13px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+.vendor-accounting-summary article span,.vendor-accounting-summary article small{color:var(--muted);font-size:10px}
+.vendor-accounting-summary article strong{overflow:hidden;font-size:16px;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.vendor-accounting-summary article small{font-size:9px}
+.opening-checkbox{display:flex!important;grid-column:1/-1;align-items:center;gap:9px!important;padding:10px 12px;border:1px solid var(--line);border-radius:8px}
+.opening-checkbox input{width:16px;height:16px}
+.cash-transfer-preview.invalid{border-color:#b42318;background:color-mix(in srgb,#b42318 7%,var(--surface))}
+@media(max-width:900px){.vendor-accounting-summary{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:700px){.vendor-accounting-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.vendor-accounting-summary article{padding:10px}.vendor-accounting-summary article strong{font-size:14px}}

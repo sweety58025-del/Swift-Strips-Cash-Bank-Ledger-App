@@ -51,6 +51,74 @@ function mockDatabase() {
 }
 
 describe("writes against the migrated vendor schema", () => {
+  it("records a cash vendor payment in both ledgers transactionally", async () => {
+    clientQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('SELECT "status" FROM "Vendor"')) {
+        return { rows: [{ status: "ACTIVE" }], rowCount: 1 };
+      }
+      if (sql.includes('SELECT "id" FROM "CustodyAccount"')) {
+        return { rows: [{ id: "office" }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    vi.spyOn(pool, "connect").mockResolvedValue({ query: clientQuery, release: vi.fn() } as never);
+    vi.spyOn(pool, "query").mockResolvedValue({ rows: [], rowCount: 0 } as never);
+
+    const response = await request(app).post("/vendor-entries").set("x-test-role", "OWNER").send({
+      vendorId: "vendor-1",
+      kind: "CASH_PAYMENT",
+      date: "2026-12-10",
+      amountPaise: 25000,
+      custodyId: "office",
+      reference: "PAY-1",
+      idempotencyKey: "00000000-0000-4000-8000-000000000004",
+    });
+
+    expect(response.status).toBe(201);
+    const ledgerInsert = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "VendorLedgerEntry"'));
+    const custodyInsert = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "CustodyEntry"'));
+    expect(ledgerInsert?.[1]).toContain("CASH_PAYMENT");
+    expect(custodyInsert?.[0]).toContain("'vendor-cash-payment'");
+    expect(custodyInsert?.[1]).toContain("office");
+    expect(clientQuery.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true);
+  });
+
+  it("allocates split cash across the oldest unallocated receipts", async () => {
+    clientQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('SELECT "id" FROM "CustodyAccount"')) {
+        return { rows: [{ id: "office" }, { id: "home" }], rowCount: 2 };
+      }
+      if (sql.includes('SELECT r."id"')) {
+        return {
+          rows: [
+            { id: "receipt-1", amountPaise: "1000", remaining: "1000" },
+            { id: "receipt-2", amountPaise: "500", remaining: "500" },
+          ],
+          rowCount: 2,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    vi.spyOn(pool, "connect").mockResolvedValue({ query: clientQuery, release: vi.fn() } as never);
+    vi.spyOn(pool, "query").mockResolvedValue({ rows: [], rowCount: 0 } as never);
+
+    const response = await request(app).post("/cash-pool/split").set("x-test-role", "OWNER").send({
+      date: "2026-12-10",
+      idempotencyKey: "00000000-0000-4000-8000-000000000005",
+      allocations: [
+        { custodyId: "office", amountPaise: 700 },
+        { custodyId: "home", amountPaise: 500 },
+      ],
+    });
+
+    expect(response.status).toBe(201);
+    expect(response.body.allocatedPaise).toBe("1200");
+    const distributions = clientQuery.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO "CashDistribution"'));
+    expect(distributions.map(([, values]) => values[3])).toEqual(["700", "300", "200"]);
+    expect(distributions.map(([, values]) => values[1])).toEqual(["receipt-1", "receipt-1", "receipt-2"]);
+    expect(clientQuery.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true);
+  });
+
   it("lists user-management fields without returning secrets", async () => {
     const listQuery = vi.spyOn(pool, "query").mockResolvedValue({
       rows: [{ id: "user-1", email: "owner@example.test", name: "Owner", role: "OWNER", active: true, totpEnabled: true, createdAt: new Date("2026-01-01T00:00:00.000Z") }],
@@ -327,8 +395,8 @@ describe("writes against the migrated vendor schema", () => {
     expect(clientQuery.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true);
   });
 
-  it("rejects an exchange when the receipt distribution is incomplete", async () => {
-    const connect = vi.spyOn(pool, "connect");
+  it("allows a partly distributed exchange receipt on a separate date", async () => {
+    mockDatabase();
     const response = await request(app).post("/exchanges").set("x-test-role", "OWNER").send({
       vendorId: "vendor-1",
       date: "2026-12-10",
@@ -339,14 +407,20 @@ describe("writes against the migrated vendor schema", () => {
       idempotencyKey: "00000000-0000-4000-8000-000000000006",
       receipt: {
         amountPaise: 5000,
+        date: "2026-12-11",
         receivedBy: "Accounts",
         idempotencyKey: "00000000-0000-4000-8000-000000000007",
         distributions: [{ custodyId: "office", amountPaise: 4000, handedTo: "Office Custodian" }],
       },
     });
 
-    expect(response.status).toBe(400);
-    expect(connect).not.toHaveBeenCalled();
+    expect(response.status).toBe(201);
+    const receiptInsert = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "CashReceipt"'));
+    expect(receiptInsert?.[1][3]).toBe("2026-12-11");
+    expect(receiptInsert?.[1][7]).toBe("PARTLY_DISTRIBUTED");
+    const distributionInsert = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "CashDistribution"'));
+    expect(distributionInsert?.[1][4]).toBe("2026-12-11");
+    expect(clientQuery.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true);
   });
 
   it("prevents transfers from vendors requiring review", async () => {
