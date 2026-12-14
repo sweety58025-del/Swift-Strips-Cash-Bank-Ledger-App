@@ -50,6 +50,14 @@ describe("server role permissions", () => {
     expect(transfer.status).toBe(403);
     const receipt = await request(app).post("/receipts").set("x-test-role", "CEO").send({ amountPaise: 1000 });
     expect(receipt.status).toBe(403);
+    const opening = await request(app).post("/vendors/vendor-a/opening-balance").set("x-test-role", "CEO").send({});
+    const custodyOpening = await request(app).post("/custody/office/opening-balance").set("x-test-role", "CEO").send({});
+    const custodyTransfer = await request(app).post("/custody/transfers").set("x-test-role", "CEO").send({});
+    const reverseOpening = await request(app).post("/opening-balances/opening-a/reverse").set("x-test-role", "CEO").send({});
+    expect(opening.status).toBe(403);
+    expect(custodyOpening.status).toBe(403);
+    expect(custodyTransfer.status).toBe(403);
+    expect(reverseOpening.status).toBe(403);
   });
 
   it("allows Accounts to create entries but refuses approval and vendor management", async () => {

@@ -30,7 +30,8 @@ async function main() {
     VALUES
       ('custody-office','Office Cash Box','Office Custodian','OFFICE',true,$1,$1),
       ('custody-home','Home Custody','Owner','HOME',true,$1,$1),
-      ('custody-travel','Named Custodian','Travel Custodian','CUSTODIAN',true,$1,$1)
+      ('custody-travel','Named Custodian','Travel Custodian','CUSTODIAN',true,$1,$1),
+      ('custody-pool','Cash Pool','Accounts','POOL',true,$1,$1)
     ON CONFLICT ("name") DO NOTHING
   `, [now]);
 

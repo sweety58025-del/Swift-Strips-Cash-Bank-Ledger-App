@@ -821,7 +821,7 @@ app.post("/vendors", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   }
 });
 
-async function openingPreview(poolOrClient: pg.Pool | pg.PoolClient, vendorId: string) {
+async function openingPreview(poolOrClient: pg.Pool | pg.PoolClient, vendorId: string, asOfDate?: string) {
   const opening = (await poolOrClient.query(
     `SELECT "direction","amountPaise","asOfDate","note","id","state" FROM "OpeningBalance"
      WHERE "vendorId"=$1 AND "state"='ACTIVE' LIMIT 1`,
@@ -830,8 +830,10 @@ async function openingPreview(poolOrClient: pg.Pool | pg.PoolClient, vendorId: s
   const totals = (await poolOrClient.query(
     `SELECT
       COALESCE((SELECT SUM("amountPaise") FROM "BankTransfer" WHERE "vendorId"=$1 AND "isReversal"=false AND "state"!='REVERSED'),0) AS transfers,
-      COALESCE((SELECT SUM("amountPaise") FROM "CashReceipt" WHERE "vendorId"=$1 AND "isReversal"=false AND "state"!='REVERSED'),0) AS receipts`,
-    [vendorId],
+      COALESCE((SELECT SUM("amountPaise") FROM "CashReceipt" WHERE "vendorId"=$1 AND "isReversal"=false AND "state"!='REVERSED'),0) AS receipts,
+      (SELECT COUNT(*) FROM "BankTransfer" WHERE "vendorId"=$1 AND "isReversal"=false AND "state"!='REVERSED' AND "date"::date<$2::date)
+      + (SELECT COUNT(*) FROM "CashReceipt" WHERE "vendorId"=$1 AND "isReversal"=false AND "state"!='REVERSED' AND "date"::date<$2::date) AS "priorEntryCount"`,
+    [vendorId, asOfDate ?? (opening ? new Date(opening.asOfDate).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10))],
   )).rows[0];
   const signed = opening ? openingSignedPaise(opening.direction, BigInt(opening.amountPaise)) : 0n;
   const current = signed + BigInt(totals.receipts) - BigInt(totals.transfers);
@@ -844,11 +846,14 @@ async function openingPreview(poolOrClient: pg.Pool | pg.PoolClient, vendorId: s
     transfersSentPaise: BigInt(totals.transfers).toString(),
     cashReceivedPaise: BigInt(totals.receipts).toString(),
     currentBalancePaise: current.toString(),
+    priorEntryCount: Number(totals.priorEntryCount),
   };
 }
 
 app.get("/vendors/:id/opening-balance", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
-  res.json(await openingPreview(pool, Array.isArray(req.params.id) ? req.params.id[0] : req.params.id));
+  const asOfDate = req.query.asOfDate;
+  if (asOfDate !== undefined && !isValidDateInput(asOfDate)) return res.status(400).json({ error: "Provide a valid as-of date." });
+  res.json(await openingPreview(pool, Array.isArray(req.params.id) ? req.params.id[0] : req.params.id, typeof asOfDate === "string" ? asOfDate : undefined));
 });
 
 app.post("/vendors/:id/opening-balance", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
@@ -1278,20 +1283,23 @@ app.post("/custody/:id/opening-balance", requireRole("OWNER", "ACCOUNTS"), async
     if (parsed.data.amountPaise === 0) {
       if (!old) { await client.query("ROLLBACK"); return res.status(404).json({ error: "No active opening balance" }); }
       await client.query(`UPDATE "OpeningBalance" SET "state"='REVERSED' WHERE "id"=$1`, [old.id]);
-      await client.query(`INSERT INTO "CustodyEntry" ("id","custodyId","direction","amountPaise","reason","linkedRecord","createdAt","updatedAt") VALUES ($1,$2,'out',$3,'opening-reversal',$4,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`entry-${randomUUID()}`, req.params.id, old.amountPaise, old.id]);
+      await client.query(`INSERT INTO "CustodyEntry" ("id","custodyId","direction","amountPaise","reason","linkedRecord","date","createdAt","updatedAt") VALUES ($1,$2,$3,$4,'opening-reversal',$5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`entry-${randomUUID()}`, req.params.id, old.direction === "TO_TAKE" ? "out" : "in", old.amountPaise, old.id]);
       await client.query(`INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","beforeJson","afterJson","timestamp") VALUES (gen_random_uuid()::text,$1,'CLEAR_CUSTODY_OPENING','OpeningBalance',$2,$3,$4,CURRENT_TIMESTAMP)`, [req.user?.id ?? null, old.id, JSON.stringify(old), JSON.stringify({ state: "REVERSED" })]);
       await client.query("COMMIT");
       return res.status(200).json({ reversedId: old.id });
     }
     const pending = await requiresOpeningApproval(client, parsed.data.asOfDate, parsed.data.amountPaise);
     const openingId = `opening-${randomUUID()}`;
-    if (old) await client.query(`UPDATE "OpeningBalance" SET "state"='REVERSED' WHERE "id"=$1`, [old.id]);
+    if (old) {
+      await client.query(`UPDATE "OpeningBalance" SET "state"='REVERSED' WHERE "id"=$1`, [old.id]);
+      await client.query(`INSERT INTO "CustodyEntry" ("id","custodyId","direction","amountPaise","reason","linkedRecord","date","createdAt","updatedAt") VALUES ($1,$2,$3,$4,'opening-reversal',$5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`entry-${randomUUID()}`, req.params.id, old.direction === "TO_TAKE" ? "out" : "in", old.amountPaise, old.id]);
+    }
     await client.query(
       `INSERT INTO "OpeningBalance" ("id","custodyId","direction","amountPaise","asOfDate","note","state","reversesId","createdById","idempotencyKey","createdAt")
        VALUES ($1,$2,$3,$4,$5::date,$6,$7::"OpeningBalanceState",$8,$9,$10,CURRENT_TIMESTAMP)`,
       [openingId, req.params.id, parsed.data.direction, parsed.data.amountPaise.toString(), parsed.data.asOfDate, parsed.data.note ?? null, pending ? "PENDING_APPROVAL" : "ACTIVE", old?.id ?? null, req.user?.id ?? null, parsed.data.idempotencyKey],
     );
-    if (!pending) await client.query(`INSERT INTO "CustodyEntry" ("id","custodyId","direction","amountPaise","reason","linkedRecord","createdAt","updatedAt") VALUES ($1,$2,'in',$3,'opening',$4,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`entry-${randomUUID()}`, req.params.id, parsed.data.amountPaise.toString(), openingId]);
+    if (!pending) await client.query(`INSERT INTO "CustodyEntry" ("id","custodyId","direction","amountPaise","reason","linkedRecord","date","createdAt","updatedAt") VALUES ($1,$2,$3,$4,'opening',$5,$6::date,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`entry-${randomUUID()}`, req.params.id, parsed.data.direction === "TO_TAKE" ? "in" : "out", parsed.data.amountPaise.toString(), openingId, parsed.data.asOfDate]);
     await client.query(`INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","beforeJson","afterJson","timestamp") VALUES (gen_random_uuid()::text,$1,'SET_CUSTODY_OPENING','OpeningBalance',$2,$3,$4,CURRENT_TIMESTAMP)`, [req.user?.id ?? null, openingId, JSON.stringify(old ?? null), JSON.stringify({ amountPaise: parsed.data.amountPaise, asOfDate: parsed.data.asOfDate, state: pending ? "PENDING_APPROVAL" : "ACTIVE" })]);
     await client.query("COMMIT");
     res.status(pending ? 202 : 200).json({ id: openingId, state: pending ? "PENDING_APPROVAL" : "ACTIVE" });
@@ -1326,8 +1334,8 @@ app.post("/custody/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res
     `, [parsed.data.fromCustodyId])).rows[0].balance;
     if (BigInt(source) < BigInt(parsed.data.amountPaise)) throw new Error("Transfer exceeds source custody balance");
     const linkedRecord = `custody-transfer:${parsed.data.idempotencyKey}`;
-    await client.query(`INSERT INTO "CustodyEntry" ("id","custodyId","direction","amountPaise","reason","linkedRecord","createdAt","updatedAt") VALUES ($1,$2,'out',$3,'custody-transfer',$4,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`entry-${randomUUID()}`, parsed.data.fromCustodyId, parsed.data.amountPaise.toString(), linkedRecord]);
-    await client.query(`INSERT INTO "CustodyEntry" ("id","custodyId","direction","amountPaise","reason","linkedRecord","createdAt","updatedAt") VALUES ($1,$2,'in',$3,'custody-transfer',$4,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`entry-${randomUUID()}`, parsed.data.toCustodyId, parsed.data.amountPaise.toString(), linkedRecord]);
+    await client.query(`INSERT INTO "CustodyEntry" ("id","custodyId","direction","amountPaise","reason","linkedRecord","date","createdAt","updatedAt") VALUES ($1,$2,'out',$3,'custody-transfer',$4,$5::date,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`entry-${randomUUID()}`, parsed.data.fromCustodyId, parsed.data.amountPaise.toString(), linkedRecord, parsed.data.date]);
+    await client.query(`INSERT INTO "CustodyEntry" ("id","custodyId","direction","amountPaise","reason","linkedRecord","date","createdAt","updatedAt") VALUES ($1,$2,'in',$3,'custody-transfer',$4,$5::date,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`entry-${randomUUID()}`, parsed.data.toCustodyId, parsed.data.amountPaise.toString(), linkedRecord, parsed.data.date]);
     await client.query(`INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","beforeJson","afterJson","timestamp") VALUES (gen_random_uuid()::text,$1,'CUSTODY_TRANSFER','CustodyTransfer',$2,$3,$4,CURRENT_TIMESTAMP)`, [req.user?.id ?? null, linkedRecord, JSON.stringify({ fromCustodyId: parsed.data.fromCustodyId, sourceBalancePaise: source }), JSON.stringify({ toCustodyId: parsed.data.toCustodyId, amountPaise: parsed.data.amountPaise, date: parsed.data.date, note: parsed.data.note ?? null })]);
     await client.query("COMMIT");
     res.status(201).json({ linkedRecord, amountPaise: parsed.data.amountPaise.toString() });
@@ -1367,7 +1375,7 @@ app.get("/custody/entries", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req,
       FROM "CashDistribution" d
       JOIN "CustodyAccount" c ON c."id"=d."custodyId"
       UNION ALL
-      SELECT e."id",e."createdAt" AS "date",e."custodyId",c."name" AS "custodyName",
+      SELECT e."id",e."date",e."custodyId",c."name" AS "custodyName",
         e."direction",e."amountPaise",e."reason",e."linkedRecord" AS "reference",
         NULL AS "handedTo",NULL AS "acknowledgement",'POSTED' AS "state"
       FROM "CustodyEntry" e

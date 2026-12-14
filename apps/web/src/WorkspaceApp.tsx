@@ -36,6 +36,21 @@ type DateFilter = { from: string; to: string; label: string };
 const indian = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 });
 const rupees = (paise: string) => indian.format(Number(paise) / 100);
 
+function amountToPaise(value: string): number {
+  if (!/^\d+(?:\.\d{1,2})?$/.test(value)) throw new Error("Enter an amount with up to two decimal places.");
+  const [whole, fraction = ""] = value.split(".");
+  const paise = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, "0"));
+  if (paise > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("Amount is too large.");
+  return Number(paise);
+}
+
+function balanceLabel(paise: string): string {
+  const balance = BigInt(paise);
+  if (balance < 0n) return `Vendor owes you ${rupees((-balance).toString())}`;
+  if (balance > 0n) return `You owe vendor ${rupees(balance.toString())}`;
+  return "Settled";
+}
+
 function dateInputValue(date: Date) {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -120,13 +135,6 @@ function createInitialPassword() {
 }
 
 function Dashboard({ dateFilter, onDateFilterChange }: { dateFilter: DateFilter; onDateFilterChange: (value: DateFilter) => void }) {
-  const [recordOpen, setRecordOpen] = useState(false);
-  const [recordTab, setRecordTab] = useState<"single" | "swap" | "opening">("opening");
-  const [openingTarget, setOpeningTarget] = useState<"vendor" | "custody">("vendor");
-  const [openingRecord, setOpeningRecord] = useState({ vendorId: "", custodyId: "", direction: "TO_TAKE", amount: "", date: dateInputValue(new Date()), note: "" });
-  const [saving] = useState(false);
-  const vendors: Vendor[] = [];
-  const submitOpening = (event: FormEvent) => event.preventDefault();
   const [summary, setSummary] = useState<Summary>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -187,8 +195,6 @@ function Dashboard({ dateFilter, onDateFilterChange }: { dateFilter: DateFilter;
         <div className="position-net"><span>Net position</span><strong>{oweUs === weOwe ? "Settled overall" : oweUs > weOwe ? `Net vendor dues ${rupees((oweUs - weOwe).toString())}` : `Net payable ${rupees((weOwe - oweUs).toString())}`}</strong></div>
         <div className="position-split" aria-label={`Vendors owe us share ${oweUsShare} percent`}><span style={{ width: `${oweUsShare}%` }} /></div>
       </section>
-      {recordOpen && <div className="modal-backdrop" role="presentation"><section className="modal-panel" role="dialog" aria-modal="true" aria-labelledby="record-transaction-title"><div className="panel-heading"><div><p className="eyebrow">Record transaction</p><h2 id="record-transaction-title">Opening balance</h2></div><button className="icon-button" type="button" aria-label="Close" onClick={() => setRecordOpen(false)}><X size={18} /></button></div><div className="ledger-tabs"><button className={recordTab === "single" ? "active" : ""} onClick={() => setRecordTab("single")}>Single entry</button><button className={recordTab === "swap" ? "active" : ""} onClick={() => setRecordTab("swap")}>Barter swap & cash split</button><button className={recordTab === "opening" ? "active" : ""} onClick={() => setRecordTab("opening")}>Opening balance</button></div>{recordTab !== "opening" ? <div className="empty-state"><h3>{recordTab === "single" ? "Use the existing transfer / receipt forms" : "Use the existing exchange form"}</h3><a className="primary-button" href="#exchange">Open exchange form</a></div> : <form className="opening-modal-form" onSubmit={submitOpening}><div className="opening-target-toggle"><button type="button" className={openingTarget === "vendor" ? "selected" : ""} onClick={() => setOpeningTarget("vendor")}>Vendor</button><button type="button" className={openingTarget === "custody" ? "selected" : ""} onClick={() => setOpeningTarget("custody")}>Office / Home / Cash pool</button></div>{openingTarget === "vendor" ? <label>Vendor<select value={openingRecord.vendorId} onChange={(event) => setOpeningRecord({ ...openingRecord, vendorId: event.target.value })}><option value="">Select vendor</option>{vendors.map((vendor) => <option value={vendor.id} key={vendor.id}>{vendor.name}</option>)}</select></label> : <label>Cash ledger<select value={openingRecord.custodyId} onChange={(event) => setOpeningRecord({ ...openingRecord, custodyId: event.target.value })}><option value="">Select cash ledger</option><option value="office">Office Cash Box</option><option value="home">Home Custody</option><option value="pool">Cash Pool</option></select></label>}<div className="opening-direction"><button type="button" className={openingRecord.direction === "TO_TAKE" ? "selected" : ""} onClick={() => setOpeningRecord({ ...openingRecord, direction: "TO_TAKE" })}><strong>To Take (+)</strong><small>{openingTarget === "vendor" ? "Vendor owes you before entries" : "Cash in hand"}</small></button><button type="button" className={openingRecord.direction === "TO_PAY" ? "selected" : ""} onClick={() => setOpeningRecord({ ...openingRecord, direction: "TO_PAY" })}><strong>To Pay (−)</strong><small>{openingTarget === "vendor" ? "You owe vendor before entries" : "Cash owed out"}</small></button></div><label>Amount (₹)<input type="number" min="0" step="0.01" placeholder="e.g. 5000, enter 0 to clear" value={openingRecord.amount} onChange={(event) => setOpeningRecord({ ...openingRecord, amount: event.target.value })} /></label><label>Opening date<input type="date" max={dateInputValue(new Date())} value={openingRecord.date} onChange={(event) => setOpeningRecord({ ...openingRecord, date: event.target.value })} /></label><label>Note<input value={openingRecord.note} onChange={(event) => setOpeningRecord({ ...openingRecord, note: event.target.value })} placeholder="Previous balance brought forward" /></label><aside className="opening-preview"><p className="eyebrow">Balance preview</p><dl><dt>Opening balance</dt><dd>{openingRecord.amount ? rupees(String(Math.round(Number(openingRecord.amount) * 100))) : "—"}</dd><dt>+ Transfers sent</dt><dd>—</dd><dt>− Cash received</dt><dd>—</dd><dt>= Current balance</dt><dd>{openingRecord.amount ? rupees(String((openingRecord.direction === "TO_TAKE" ? -1 : 1) * Math.round(Number(openingRecord.amount) * 100))) : "—"}</dd></dl><strong>{openingRecord.amount ? openingRecord.direction === "TO_TAKE" ? `Vendor owes you ${rupees(String(Math.round(Number(openingRecord.amount) * 100)))}` : `You owe vendor ${rupees(String(Math.round(Number(openingRecord.amount) * 100)))}` : "Enter an opening amount"}</strong></aside><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setRecordOpen(false)}>Cancel</button><button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Record opening"}</button></div></form>}</section></div>}
-
       <section className="kpi-grid dashboard-kpis" aria-label="Cash ledger key metrics">
         {cards.map((card) => (
           <a className={`kpi-card ${card.tone}`} href={card.href} key={card.label}>
@@ -300,9 +306,8 @@ function Vendors({ userRole }: { userRole?: UserRole }) {
   const [openingOpen, setOpeningOpen] = useState(false);
   const [openingForm, setOpeningForm] = useState({ direction: "TO_TAKE", amount: "", asOfDate: dateInputValue(new Date()), note: "" });
   const [recordOpen, setRecordOpen] = useState(false);
-  const [recordTab, setRecordTab] = useState<"single" | "swap" | "opening">("opening");
-  const [openingTarget, setOpeningTarget] = useState<"vendor" | "custody">("vendor");
-  const [openingRecord, setOpeningRecord] = useState({ vendorId: "", custodyId: "", direction: "TO_TAKE", amount: "", date: dateInputValue(new Date()), note: "" });
+  const [newVendorFromOpening, setNewVendorFromOpening] = useState(false);
+  const [newlyCreatedVendorId, setNewlyCreatedVendorId] = useState("");
   const [saving, setSaving] = useState(false);
   const [success, setSuccess] = useState("");
   const [view, setView] = useState<"table" | "grid">("table");
@@ -337,55 +342,43 @@ function Vendors({ userRole }: { userRole?: UserRole }) {
     try {
       const opening = openingForm.amount.trim() ? {
         direction: openingForm.direction,
-        amountPaise: Math.round(Number(openingForm.amount) * 100),
+        amountPaise: amountToPaise(openingForm.amount),
         asOfDate: openingForm.asOfDate,
         note: openingForm.note || undefined,
       } : undefined;
-      await api("/api/vendors", { method: "POST", body: JSON.stringify({ ...vendorForm, opening, idempotencyKey: crypto.randomUUID() }) });
+      const created = await api("/api/vendors", { method: "POST", body: JSON.stringify({ ...vendorForm, opening, idempotencyKey: crypto.randomUUID() }) });
       setVendorForm({ name: "", phone: "", bankHolder: "", bankName: "", accountNo: "", ifsc: "", gstinPan: "" });
       setOpeningForm({ direction: "TO_TAKE", amount: "", asOfDate: dateInputValue(new Date()), note: "" });
       setOpeningOpen(false);
       setAddOpen(false);
       setSuccess("Vendor added.");
+      if (newVendorFromOpening) {
+        setNewlyCreatedVendorId(created.id);
+        setNewVendorFromOpening(false);
+        setRecordOpen(true);
+      }
       await loadVendors();
     } catch (caught) { setError(caught instanceof Error ? caught.message : "Unable to add vendor"); }
     finally { setSaving(false); }
   }
 
-  async function submitOpening(event: FormEvent) {
-    event.preventDefault();
-    if (!openingRecord.amount) return;
-    setSaving(true);
-    setError("");
-    try {
-      const amountPaise = Math.round(Number(openingRecord.amount) * 100);
-      const body = { direction: openingRecord.direction, amountPaise, asOfDate: openingRecord.date, note: openingRecord.note || undefined, idempotencyKey: crypto.randomUUID() };
-      if (openingTarget === "vendor") {
-        if (!openingRecord.vendorId) throw new Error("Choose a vendor");
-        await api(`/api/vendors/${openingRecord.vendorId}/opening-balance`, { method: "POST", body: JSON.stringify(body) });
-      } else {
-        if (!openingRecord.custodyId) throw new Error("Choose a cash ledger");
-        await api(`/api/custody/${openingRecord.custodyId}/opening-balance`, { method: "POST", body: JSON.stringify(body) });
-      }
-      setSuccess("Opening balance recorded.");
-      setRecordOpen(false);
-      await loadVendors();
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to record opening balance");
-    } finally { setSaving(false); }
-  }
-
   return (
     <main className="workspace-main">
-      <header className="page-heading"><div><p className="eyebrow">Vendor master</p><h1>Vendors</h1><p>{loading ? "Loading connected ledger…" : `${vendors.length} vendor records · balances from posted entries`}</p></div><div className="page-actions">{userRole !== "CEO" && <button className="secondary-button" type="button" onClick={() => setRecordOpen(true)}>Record transaction</button>}<button className="primary-button" type="button" onClick={() => setAddOpen((open) => !open)}><Plus size={17} /> Add vendor</button></div></header>
+      <header className="page-heading"><div><p className="eyebrow">Vendor master</p><h1>Vendors</h1><p>{loading ? "Loading connected ledger…" : `${vendors.length} vendor records · balances from posted entries`}</p></div><div className="page-actions">{userRole !== "CEO" && <button className="secondary-button" type="button" onClick={() => setRecordOpen(true)}>Record Vendor Transaction</button>}<button className="primary-button" type="button" onClick={() => { setNewVendorFromOpening(false); setAddOpen((open) => !open); }}><Plus size={17} /> Add vendor</button></div></header>
       {error && <div className="inline-error" role="alert">{error}<button onClick={() => void loadVendors()}>Retry</button></div>}
       {success && <div className="inline-success" role="status">{success}</div>}
-      {addOpen && <section className="panel add-vendor-panel"><div className="panel-heading"><h2>Add vendor</h2><button className="icon-button" type="button" aria-label="Close form" onClick={() => setAddOpen(false)}><X size={18} /></button></div><form className="vendor-create-form" onSubmit={createVendor}>{([
+      {addOpen && <section className="panel add-vendor-panel"><div className="panel-heading"><h2>Add vendor</h2><button className="icon-button" type="button" aria-label="Close form" onClick={() => { setAddOpen(false); setNewVendorFromOpening(false); }}><X size={18} /></button></div><form className="vendor-create-form" onSubmit={createVendor}>{([
         ["name", "Vendor name"], ["phone", "Phone"], ["bankHolder", "Account holder"], ["bankName", "Bank name"], ["accountNo", "Account number"], ["ifsc", "IFSC"], ["gstinPan", "GSTIN / PAN"],
       ] as const).map(([field, label]) => <label key={field}>{label}{field !== "name" && <span className="field-optional" aria-hidden="true">Optional</span>}<input required={field === "name"} value={vendorForm[field]} onChange={(event) => setVendorForm({ ...vendorForm, [field]: event.target.value })} /></label>)}
         {userRole !== "CEO" && <section className="opening-form-section"><button type="button" className="text-button" onClick={() => setOpeningOpen((open) => !open)}><span className="eyebrow">Opening balance</span>{openingOpen ? "Collapse" : "Add optional opening"}</button>{openingOpen && <div className="opening-grid"><div className="opening-direction"><button type="button" className={openingForm.direction === "TO_TAKE" ? "selected" : ""} onClick={() => setOpeningForm({ ...openingForm, direction: "TO_TAKE" })}><strong>To Take (+)</strong><small>Vendor owes you before entries</small></button><button type="button" className={openingForm.direction === "TO_PAY" ? "selected" : ""} onClick={() => setOpeningForm({ ...openingForm, direction: "TO_PAY" })}><strong>To Pay (−)</strong><small>You owe vendor before entries</small></button></div><label>Amount (₹)<input type="number" min="0" step="0.01" placeholder="e.g. 5000" value={openingForm.amount} onChange={(event) => setOpeningForm({ ...openingForm, amount: event.target.value })} /></label><label>As-of date<input type="date" max={dateInputValue(new Date())} value={openingForm.asOfDate} onChange={(event) => setOpeningForm({ ...openingForm, asOfDate: event.target.value })} /></label><label>Note<input value={openingForm.note} onChange={(event) => setOpeningForm({ ...openingForm, note: event.target.value })} placeholder="Previous balance brought forward" /></label></div>}</section>}
         <p className="vendor-form-note">Only the vendor name is required. To save bank details, enter bank name, account number and IFSC together.</p><button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Save vendor"}</button></form></section>}
-      {recordOpen && <div className="modal-backdrop" role="presentation"><section className="modal-panel" role="dialog" aria-modal="true" aria-labelledby="record-opening-title"><div className="panel-heading"><div><p className="eyebrow">Record transaction</p><h2 id="record-opening-title">Opening balance</h2></div><button className="icon-button" type="button" aria-label="Close" onClick={() => setRecordOpen(false)}><X size={18} /></button></div><div className="ledger-tabs"><button className={recordTab === "single" ? "active" : ""} onClick={() => setRecordTab("single")}>Single entry</button><button className={recordTab === "swap" ? "active" : ""} onClick={() => setRecordTab("swap")}>Barter swap & cash split</button><button className={recordTab === "opening" ? "active" : ""} onClick={() => setRecordTab("opening")}>Opening balance</button></div>{recordTab === "opening" ? <form className="opening-modal-form" onSubmit={submitOpening}><div className="opening-target-toggle"><button type="button" className={openingTarget === "vendor" ? "selected" : ""} onClick={() => setOpeningTarget("vendor")}>Vendor</button><button type="button" className={openingTarget === "custody" ? "selected" : ""} onClick={() => setOpeningTarget("custody")}>Office / Home / Cash pool</button></div>{openingTarget === "vendor" ? <label>Vendor<select value={openingRecord.vendorId} onChange={(event) => setOpeningRecord({ ...openingRecord, vendorId: event.target.value })}><option value="">Select vendor</option>{vendors.map((vendor) => <option value={vendor.id} key={vendor.id}>{vendor.name}</option>)}</select></label> : <label>Cash ledger<select value={openingRecord.custodyId} onChange={(event) => setOpeningRecord({ ...openingRecord, custodyId: event.target.value })}><option value="">Select cash ledger</option><option value="office">Office Cash Box</option><option value="home">Home Custody</option><option value="pool">Cash Pool</option></select></label>}<div className="opening-direction"><button type="button" className={openingRecord.direction === "TO_TAKE" ? "selected" : ""} onClick={() => setOpeningRecord({ ...openingRecord, direction: "TO_TAKE" })}><strong>To Take (+)</strong><small>Vendor owes you / cash in hand</small></button><button type="button" className={openingRecord.direction === "TO_PAY" ? "selected" : ""} onClick={() => setOpeningRecord({ ...openingRecord, direction: "TO_PAY" })}><strong>To Pay (−)</strong><small>You owe vendor / cash owed out</small></button></div><label>Amount (₹)<input type="number" min="0" step="0.01" placeholder="e.g. 5000, enter 0 to clear" value={openingRecord.amount} onChange={(event) => setOpeningRecord({ ...openingRecord, amount: event.target.value })} /></label><label>Opening date<input type="date" max={dateInputValue(new Date())} value={openingRecord.date} onChange={(event) => setOpeningRecord({ ...openingRecord, date: event.target.value })} /></label><label>Note<input value={openingRecord.note} onChange={(event) => setOpeningRecord({ ...openingRecord, note: event.target.value })} placeholder="Previous balance brought forward" /></label><aside className="opening-preview"><p className="eyebrow">Balance preview</p><dl><dt>Opening balance</dt><dd>{openingRecord.amount ? rupees(String(Math.round(Number(openingRecord.amount) * 100))) : "—"}</dd><dt>+ Transfers sent</dt><dd>—</dd><dt>− Cash received</dt><dd>—</dd><dt>= Current balance</dt><dd>{openingRecord.amount ? rupees(String((openingRecord.direction === "TO_TAKE" ? -1 : 1) * Math.round(Number(openingRecord.amount) * 100))) : "—"}</dd></dl></aside><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setRecordOpen(false)}>Cancel</button><button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Record opening"}</button></div></form> : <div className="empty-state"><h3>Use the existing exchange form</h3><a className="primary-button" href="#exchange">Open exchange form</a></div>}</section></div>}
+      {recordOpen && <OpeningBalanceModal
+        vendors={vendors}
+        initialVendorId={newlyCreatedVendorId}
+        onClose={() => setRecordOpen(false)}
+        onNewVendor={() => { setNewVendorFromOpening(true); setRecordOpen(false); setAddOpen(true); }}
+        onSaved={async () => { setRecordOpen(false); setSuccess("Opening balance saved."); await loadVendors(); }}
+      />}
       <section className="panel vendor-list-panel">
         <div className="list-toolbar"><label className="inline-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search name or phone" /></label><div className="filter-chips">{["All vendors", "Owes us", "We owe", "Disputed", "Settled"].map((item) => <button className={filter === item ? "selected" : ""} onClick={() => setFilter(item)} key={item}>{item}</button>)}</div><div className="view-toggle"><button className={view === "table" ? "selected" : ""} onClick={() => setView("table")} aria-label="Table view"><FileText size={16} /></button><button className={view === "grid" ? "selected" : ""} onClick={() => setView("grid")} aria-label="Grid view"><LayoutDashboard size={16} /></button></div></div>
         {loading ? <div className="list-skeleton"><div /><div /><div /></div> : !visible.length ? <EmptyState title={query || filter !== "All vendors" ? "No vendors match these filters" : "No vendor records in this ledger"} detail={query || filter !== "All vendors" ? "Clear the search or choose another balance filter." : "The connected ledger currently contains no vendor rows. Add a vendor or ask your administrator to import the vendor master."} action={query || filter !== "All vendors" ? undefined : "Add first vendor"} onAction={() => setAddOpen(true)} /> : view === "grid" ? (
@@ -398,6 +391,197 @@ function Vendors({ userRole }: { userRole?: UserRole }) {
   );
 }
 
+type OpeningBalancePreview = {
+  active: null | { id: string; direction: "TO_TAKE" | "TO_PAY"; amountPaise: string; asOfDate: string; note: string | null };
+  transfersSentPaise?: string;
+  cashReceivedPaise?: string;
+  currentBalancePaise: string;
+  priorEntryCount?: number;
+};
+
+function OpeningBalanceModal({
+  vendors,
+  initialVendorId,
+  initialAmount = "",
+  onClose,
+  onNewVendor,
+  onSaved,
+}: {
+  vendors: Vendor[];
+  initialVendorId: string;
+  initialAmount?: string;
+  onClose: () => void;
+  onNewVendor?: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const [tab, setTab] = useState<"single" | "swap" | "opening">("opening");
+  const [target, setTarget] = useState<"vendor" | "custody">("vendor");
+  const [vendorId, setVendorId] = useState(initialVendorId);
+  const [custodyId, setCustodyId] = useState("");
+  const [accounts, setAccounts] = useState<Array<{ id: string; name: string; balancePaise: string }>>([]);
+  const [direction, setDirection] = useState<"TO_TAKE" | "TO_PAY">("TO_TAKE");
+  const [amount, setAmount] = useState(initialAmount);
+  const [asOfDate, setAsOfDate] = useState(dateInputValue(new Date()));
+  const [note, setNote] = useState("");
+  const [preview, setPreview] = useState<OpeningBalancePreview>();
+  const [loadingPreview, setLoadingPreview] = useState(false);
+  const [loadingAccounts, setLoadingAccounts] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    api("/api/custody")
+      .then((data) => setAccounts(data.items))
+      .catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load cash ledgers"))
+      .finally(() => setLoadingAccounts(false));
+  }, []);
+
+  useEffect(() => {
+    if ((target === "vendor" && !vendorId) || (target === "custody" && !custodyId)) {
+      setPreview(undefined);
+      setLoadingPreview(false);
+      return;
+    }
+    let active = true;
+    setLoadingPreview(true);
+    setError("");
+    const url = target === "vendor"
+      ? `/api/vendors/${vendorId}/opening-balance?asOfDate=${encodeURIComponent(asOfDate)}`
+      : `/api/custody/${custodyId}/opening-balance`;
+    api(url)
+      .then((data) => { if (active) setPreview(data); })
+      .catch((caught) => { if (active) setError(caught instanceof Error ? caught.message : "Unable to load balance preview"); })
+      .finally(() => { if (active) setLoadingPreview(false); });
+    return () => { active = false; };
+  }, [target, vendorId, custodyId, asOfDate]);
+
+  useEffect(() => {
+    if (!amount) setDirection(preview?.active?.direction ?? "TO_TAKE");
+  }, [preview, amount]);
+
+  const matchingAccount = accounts.find((account) => account.id === custodyId);
+  const proposedAmount = amount === "" ? null : (() => {
+    try { return amountToPaise(amount); } catch { return null; }
+  })();
+  const proposedSigned = proposedAmount === null ? null : direction === "TO_TAKE" ? -BigInt(proposedAmount) : BigInt(proposedAmount);
+  const activeSigned = preview?.active
+    ? (preview.active.direction === "TO_TAKE" ? -1n : 1n) * BigInt(preview.active.amountPaise)
+    : 0n;
+  const vendorCurrent = preview
+    ? BigInt(preview.currentBalancePaise) - activeSigned + (proposedSigned ?? activeSigned)
+    : proposedSigned ?? 0n;
+  const custodyCurrent = matchingAccount
+    ? BigInt(matchingAccount.balancePaise) - activeSigned + (proposedSigned ?? activeSigned)
+    : proposedSigned ?? 0n;
+  const signedCurrent = target === "vendor" ? vendorCurrent : custodyCurrent;
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    if (amount === "") { setError("Enter an amount. Enter 0 to clear an existing opening balance."); return; }
+    if (proposedAmount === null) { setError("Enter a valid amount with up to two decimal places."); return; }
+    if (target === "vendor" && !vendorId) { setError("Select a vendor."); return; }
+    if (target === "custody" && !custodyId) { setError("Select a cash ledger."); return; }
+    setSaving(true);
+    try {
+      const body = {
+        direction,
+        amountPaise: proposedAmount,
+        asOfDate,
+        note: note || undefined,
+        idempotencyKey: crypto.randomUUID(),
+      };
+      if (target === "vendor") {
+        await api(`/api/vendors/${vendorId}/opening-balance`, { method: "POST", body: JSON.stringify(body) });
+      } else {
+        await api(`/api/custody/${custodyId}/opening-balance`, { method: "POST", body: JSON.stringify(body) });
+      }
+      await onSaved();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to save opening balance");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="presentation">
+      <section className="modal-panel opening-balance-modal" role="dialog" aria-modal="true" aria-labelledby="record-opening-title">
+        <div className="panel-heading">
+          <div><p className="eyebrow">Record Vendor Transaction</p><h2 id="record-opening-title">Opening Balance</h2></div>
+          <button className="icon-button" type="button" aria-label="Close" onClick={onClose}><X size={18} /></button>
+        </div>
+        <div className="ledger-tabs">
+          <button type="button" className={tab === "single" ? "active" : ""} onClick={() => setTab("single")}>Single Ledger Entry</button>
+          <button type="button" className={tab === "swap" ? "active" : ""} onClick={() => setTab("swap")}>Barter Swap & Cash Split</button>
+          <button type="button" className={tab === "opening" ? "active" : ""} onClick={() => setTab("opening")}>Opening Balance</button>
+        </div>
+        {tab !== "opening" ? (
+          <div className="opening-tab-link">
+            <p>{tab === "single" ? "Record a bank transfer or cash receipt in the existing ledger form." : "Record a linked transfer and receipt in the exchange form."}</p>
+            <a className="primary-button" href="#exchange" onClick={onClose}>Open existing form</a>
+          </div>
+        ) : (
+          <form className="opening-modal-form" onSubmit={submit}>
+            <p className="opening-intro">Set an opening balance with date for a vendor or cash ledger. It automatically adjusts against all payments made and payments received.</p>
+            <div className="opening-target-toggle">
+              <button type="button" className={target === "vendor" ? "selected" : ""} onClick={() => setTarget("vendor")}>Vendor Opening Balance</button>
+              <button type="button" className={target === "custody" ? "selected" : ""} onClick={() => setTarget("custody")}>Office / Home / Cash Pool</button>
+            </div>
+            {target === "vendor" ? (
+              <>
+                <label>Vendor
+                  <select value={vendorId} onChange={(event) => setVendorId(event.target.value)}>
+                    <option value="">Select vendor</option>
+                    {vendors.map((vendor) => <option value={vendor.id} key={vendor.id}>{vendor.name}</option>)}
+                  </select>
+                </label>
+                {onNewVendor && <button className="text-button opening-new-vendor" type="button" onClick={onNewVendor}>+ New vendor</button>}
+              </>
+            ) : (
+              <label>Cash ledger
+                <select value={custodyId} onChange={(event) => setCustodyId(event.target.value)} disabled={loadingAccounts}>
+                  <option value="">{loadingAccounts ? "Loading cash ledgers…" : "Select cash ledger"}</option>
+                  {accounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}
+                </select>
+              </label>
+            )}
+            <label className="opening-type-label">Opening Balance Type</label>
+            <div className="opening-direction">
+              <button type="button" className={direction === "TO_TAKE" ? "selected take" : ""} onClick={() => setDirection("TO_TAKE")}><strong>To Take (+)</strong><small>{target === "vendor" ? "Vendor owes you before entries" : "Cash in hand"}</small></button>
+              <button type="button" className={direction === "TO_PAY" ? "selected pay" : ""} onClick={() => setDirection("TO_PAY")}><strong>To Pay (−)</strong><small>{target === "vendor" ? "You owe vendor before entries" : "Cash owed out"}</small></button>
+            </div>
+            <label>Opening Amount (₹)<input inputMode="decimal" value={amount} onChange={(event) => setAmount(event.target.value)} placeholder="e.g. 5000 (0 to clear)" /></label>
+            <label>Opening Date<input type="date" max={dateInputValue(new Date())} value={asOfDate} onChange={(event) => setAsOfDate(event.target.value)} /></label>
+            <label className="opening-note">Note (Optional)<input value={note} onChange={(event) => setNote(event.target.value)} placeholder="e.g. Previous balance brought forward" /></label>
+            <aside className="opening-preview">
+              <p className="eyebrow">Balance Adjustment Preview</p>
+              {target === "vendor" && loadingPreview ? <p>Loading current vendor totals…</p> : (
+                <>
+                  <dl>
+                    <dt>Opening Balance</dt><dd>{proposedAmount === null ? "₹0" : rupees(String(proposedAmount))}</dd>
+                    {target === "vendor" && <>
+                      <dt>− Transfers Sent</dt><dd>{rupees(preview?.transfersSentPaise ? `-${preview.transfersSentPaise}` : "0")}</dd>
+                      <dt>+ Cash Received</dt><dd>{rupees(preview?.cashReceivedPaise ?? "0")}</dd>
+                    </>}
+                    <dt>= Current Balance</dt><dd>{rupees((signedCurrent < 0n ? -signedCurrent : signedCurrent).toString())}</dd>
+                  </dl>
+                  <strong className={signedCurrent < 0n ? "owed-to-you" : signedCurrent > 0n ? "payable" : ""}>
+                    {target === "vendor" ? balanceLabel(signedCurrent.toString()) : signedCurrent < 0n ? `Cash deficit ${rupees((-signedCurrent).toString())}` : `Cash available ${rupees(signedCurrent.toString())}`}
+                  </strong>
+                </>
+              )}
+            </aside>
+            {target === "vendor" && Boolean(preview?.priorEntryCount) && <p className="opening-warning" role="status">There are {preview?.priorEntryCount} transactions dated before this opening date. They will still be included in the running balance.</p>}
+            {error && <p className="opening-error" role="alert">{error}</p>}
+            <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : amount === "0" ? "Clear Opening Balance" : "Record Opening Balance"}</button></div>
+          </form>
+        )}
+      </section>
+    </div>
+  );
+}
+
 function VendorCard({ vendor }: { vendor: Vendor }) {
   return <a className="vendor-card" href={`#vendor/${vendor.id}`}><div className="vendor-card-head"><span className={`status-chip ${vendor.status.toLowerCase()}`}>{vendor.status.toLowerCase()}</span><small>{vendor.accountNoLast4 ? `•••• ${vendor.accountNoLast4}` : "No bank account"}</small></div><h2>{vendor.name}</h2><p>{vendor.statusText}</p><span className="text-button">Open ledger <ArrowUpRight size={14} /></span></a>;
 }
@@ -407,19 +591,32 @@ function StatusText({ label, net }: { label: string; net: string }) {
   return <span className={`status-text ${amount < 0n ? "settled" : amount > 0n ? "payable" : "neutral"}`}><i />{label}</span>;
 }
 
-function VendorLedger({ id }: { id: string }) {
+function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
   const [ledger, setLedger] = useState<any>();
   const [error, setError] = useState("");
   const [tab, setTab] = useState("Ledger");
-  useEffect(() => { setLedger(undefined); setError(""); api(`/api/vendors/${id}/ledger`).then(setLedger).catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load ledger")); }, [id]);
+  const [openingDialog, setOpeningDialog] = useState<"set" | "clear" | null>(null);
+  const [refresh, setRefresh] = useState(0);
+  useEffect(() => { setLedger(undefined); setError(""); api(`/api/vendors/${id}/ledger`).then(setLedger).catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load ledger")); }, [id, refresh]);
   if (error) return <main className="workspace-main"><section className="panel error-state" role="alert"><h2>Could not load vendor ledger</h2><p>{error}</p><button className="secondary-button" onClick={() => location.reload()}>Retry</button></section></main>;
   if (!ledger) return <main className="workspace-main"><div className="panel skeleton-card" /></main>;
   const rows = ledger.lines.filter((line: any) => tab === "Ledger" || (tab === "Transfers" && line.type === "TRANSFER") || (tab === "Receipts" && line.type === "RECEIPT"));
+  const openingLine = ledger.lines.find((line: any) => line.type === "OPENING");
+  const vendorForOpeningModal: Vendor = {
+    id,
+    name: ledger.vendor.name,
+    phone: ledger.vendor.phone,
+    status: ledger.vendor.status,
+    accountNoLast4: ledger.vendor.accountNoLast4,
+    netPaise: ledger.runningPaise,
+    statusText: ledger.vendor.statusText,
+  };
   return (
     <main className="workspace-main vendor-detail-page">
       <header className="page-heading"><div><p className="eyebrow"><a href="#vendors">Vendors</a> / Ledger</p><h1>{ledger.vendor.name}</h1><p>{ledger.vendor.phone ?? "Contact not provided"} · {ledger.vendor.bankName ?? "Bank details not provided"}</p></div><div className="page-actions"><button className="secondary-button"><ArrowUpRight size={15} /> Record transfer</button><button className="secondary-button"><ArrowDownLeft size={15} /> Record cash</button><a className="primary-button" href="#exchange"><Plus size={16} /> New exchange</a></div></header>
       <div className="vendor-detail-grid">
         <div className="vendor-ledger-column">
+          <section className="panel opening-balance-card"><div><p className="eyebrow">Opening balance</p>{openingLine ? <><strong>{openingLine.direction === "TO_TAKE" ? "Vendor owes you" : "You owe vendor"} {rupees(openingLine.amountPaise)}</strong><small>{new Date(openingLine.date).toLocaleDateString("en-IN")} {openingLine.note ? `· ${openingLine.note}` : ""}</small></> : <strong>No opening balance set</strong>}</div>{userRole !== "CEO" && <div className="opening-card-actions"><button className="secondary-button" type="button" onClick={() => setOpeningDialog("set")}>{openingLine ? "Change" : "Set"}</button>{openingLine && <button className="text-button" type="button" onClick={() => setOpeningDialog("clear")}>Clear</button>}</div>}</section>
           <section className="vendor-summary-panel panel"><div><span className="eyebrow">Current vendor position</span><strong className="vendor-balance-text">{ledger.vendor.statusText}</strong></div><div className="vendor-summary-actions"><span className={`status-chip ${ledger.vendor.status.toLowerCase()}`}>{ledger.vendor.status.toLowerCase()}</span><button className="icon-button" aria-label="More vendor actions"><MoreHorizontal size={18} /></button></div></section>
           <section className="panel ledger-data-panel">
             <div className="ledger-tabs">{["Ledger", "Transfers", "Receipts", "Proofs", "Notes & disputes"].map((item) => <button className={tab === item ? "active" : ""} key={item} onClick={() => setTab(item)}>{item}</button>)}</div>
@@ -437,6 +634,13 @@ function VendorLedger({ id }: { id: string }) {
           <section className="panel rail-card"><PanelTitle eyebrow="Statement" title="Vendor activity" /><p className="rail-footnote">{ledger.lines.length} recorded ledger entries</p><button className="secondary-button full-width" onClick={() => window.print()}><FileText size={15} /> Print statement</button></section>
         </aside>
       </div>
+      {openingDialog && <OpeningBalanceModal
+        vendors={[vendorForOpeningModal]}
+        initialVendorId={id}
+        initialAmount={openingDialog === "clear" ? "0" : ""}
+        onClose={() => setOpeningDialog(null)}
+        onSaved={async () => { setOpeningDialog(null); setRefresh((value) => value + 1); }}
+      />}
     </main>
   );
 }
@@ -577,7 +781,7 @@ function ExchangeForm() {
   );
 }
 
-function CustodyPage({ cashRegister = false }: { cashRegister?: boolean }) {
+function CustodyPage({ cashRegister = false, userRole }: { cashRegister?: boolean; userRole?: UserRole }) {
   const [accounts, setAccounts] = useState<Array<{ id: string; name: string; balancePaise: string }>>([]);
   const [entries, setEntries] = useState<Array<{
     id: string;
@@ -598,6 +802,7 @@ function CustodyPage({ cashRegister = false }: { cashRegister?: boolean }) {
   const [selectedAccount, setSelectedAccount] = useState("");
   const [acknowledging, setAcknowledging] = useState("");
   const [message, setMessage] = useState("");
+  const [transferOpen, setTransferOpen] = useState(false);
   const loadCustody = useCallback(async () => {
     try {
       setLoading(true);
@@ -673,7 +878,7 @@ function CustodyPage({ cashRegister = false }: { cashRegister?: boolean }) {
   }
   return (
     <main className="workspace-main">
-      <header className="page-heading"><div><p className="eyebrow">Cash control</p><h1>{title}</h1><p>Separate cash-in-hand balances and acknowledged custodian entries</p></div><a className="primary-button" href="#exchange"><Plus size={16} /> New exchange</a></header>
+      <header className="page-heading"><div><p className="eyebrow">Cash control</p><h1>{title}</h1><p>Separate cash-in-hand balances and acknowledged custodian entries</p></div><div className="page-actions">{userRole !== "CEO" && <button className="secondary-button" type="button" onClick={() => setTransferOpen(true)}>Cash Distribution & Transfers</button>}<a className="primary-button" href="#exchange"><Plus size={16} /> New exchange</a></div></header>
       {message && <div className="inline-success" role="status">{message}</div>}
       {cashRegister && <section className="cash-register-summary"><div><span>Cash in custody</span><strong>{rupees(cashTotal.toString())}</strong></div><div><span>Unallocated cash</span><strong>{rupees(summary?.unallocatedPaise ?? "0")}</strong></div><div><span>Physical count</span><strong>Not counted</strong></div><button className="secondary-button"><ClipboardCheck size={16} /> Count and close</button></section>}
       {!accounts.length ? <section className="panel"><EmptyState title="No custody accounts" detail="Add named custody accounts before distributing receipt cash." /></section> : (
@@ -682,7 +887,97 @@ function CustodyPage({ cashRegister = false }: { cashRegister?: boolean }) {
       <section id="custody-ledger-history" className="panel table-panel"><div className="list-toolbar"><PanelTitle eyebrow="Cash distribution ledger" title="Cash activity" /><div className="panel-actions"><label>Cash ledger<select aria-label="Filter cash ledger by account" value={selectedAccount} onChange={(event) => setSelectedAccount(event.target.value)}><option value="">All ledgers</option>{accounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></label><button className="secondary-button" type="button" onClick={exportEntries} disabled={!visibleEntries.length}>Download CSV</button></div></div>
         {!visibleEntries.length ? <EmptyState title="No cash activity recorded" detail="Acknowledged distributions and other cash ledger movements will appear here." /> : <div className="vendor-table-wrap"><table className="data-table"><thead><tr><th>Date</th><th>Cash ledger</th><th>Movement</th><th>Amount</th><th>Entry / recipient</th><th>Status</th><th /></tr></thead><tbody>{visibleEntries.map((entry) => <tr key={entry.id}><td>{new Date(entry.date).toLocaleDateString("en-IN")}</td><td>{entry.custodyName}</td><td><span className={`entry-type ${entry.direction === "in" ? "receipt" : "transfer"}`}>{entry.direction === "in" ? "Cash in" : "Cash out"}</span></td><td className="amount-cell">{rupees(entry.amountPaise)}</td><td><strong>{entry.handedTo ?? entry.reason.replaceAll("_", " ")}</strong><small>{entry.acknowledgement ?? entry.reference ?? "—"}</small></td><td><span className="status-pill">{entry.state.replaceAll("_", " ").toLowerCase()}</span></td><td>{entry.state === "PENDING_ACKNOWLEDGEMENT" && entry.reason === "distribution" ? <button className="text-button" type="button" disabled={acknowledging === entry.id} onClick={() => void acknowledge(entry)}>{acknowledging === entry.id ? "Saving…" : "Acknowledge"}</button> : "—"}</td></tr>)}</tbody></table></div>}
       </section>
+      {transferOpen && <CashDistributionTransferModal accounts={accounts} userRole={userRole} onClose={() => setTransferOpen(false)} onSaved={async () => { setTransferOpen(false); setMessage("Cash transfer recorded."); await loadCustody(); }} />}
     </main>
+  );
+}
+
+function CashDistributionTransferModal({
+  accounts,
+  userRole,
+  onClose,
+  onSaved,
+}: {
+  accounts: Array<{ id: string; name: string; balancePaise: string }>;
+  userRole?: UserRole;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const [tab, setTab] = useState<"split" | "transfer">("transfer");
+  const office = accounts.find((account) => /office/i.test(account.name));
+  const home = accounts.find((account) => /home/i.test(account.name));
+  const [direction, setDirection] = useState<"home-office" | "office-home">("home-office");
+  const [amount, setAmount] = useState("");
+  const [date, setDate] = useState(dateInputValue(new Date()));
+  const [note, setNote] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const source = direction === "home-office" ? home : office;
+  const destination = direction === "home-office" ? office : home;
+  const amountPaise = (() => {
+    try { return amount === "" ? 0 : amountToPaise(amount); } catch { return 0; }
+  })();
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    if (!source || !destination) {
+      setError("Office and Home cash ledgers must both be available before recording a transfer.");
+      return;
+    }
+    if (!amount || amountPaise <= 0) {
+      setError("Enter a transfer amount greater than zero.");
+      return;
+    }
+    if (BigInt(source.balancePaise) < BigInt(amountPaise)) {
+      setError(`The transfer exceeds the ${source.name} balance.`);
+      return;
+    }
+    setSaving(true);
+    try {
+      await api("/api/custody/transfers", {
+        method: "POST",
+        body: JSON.stringify({
+          fromCustodyId: source.id,
+          toCustodyId: destination.id,
+          amountPaise,
+          date,
+          note: note || undefined,
+          idempotencyKey: crypto.randomUUID(),
+        }),
+      });
+      await onSaved();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to record cash transfer");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="presentation">
+      <section className="modal-panel cash-transfer-modal" role="dialog" aria-modal="true" aria-labelledby="cash-transfer-title">
+        <div className="panel-heading"><h2 id="cash-transfer-title">Cash Distribution &amp; Transfers</h2><button className="icon-button" type="button" aria-label="Close" onClick={onClose}><X size={18} /></button></div>
+        <div className="ledger-tabs"><button type="button" className={tab === "split" ? "active" : ""} onClick={() => setTab("split")}>Split Unallocated Pool</button><button type="button" className={tab === "transfer" ? "active" : ""} onClick={() => setTab("transfer")}>⇄ Transfer: Office ↔ Home</button></div>
+        {tab === "split" ? (
+          <div className="opening-tab-link"><p>Distribute unallocated cash to Office or Home using the existing exchange distribution flow.</p><a className="primary-button" href="#exchange" onClick={onClose}>Open distribution form</a></div>
+        ) : (
+          <form className="cash-transfer-form" onSubmit={submit}>
+            <p className="cash-transfer-intro">Move already-distributed cash between Home and Office. Both books are updated automatically—recorded as paid out in the source ledger and received in the destination ledger.</p>
+            <div className="cash-transfer-directions">
+              <button type="button" className={direction === "home-office" ? "selected" : ""} onClick={() => setDirection("home-office")}><strong>Home&nbsp; → &nbsp;Office</strong><small>{home ? `${home.name} balance: ${rupees(home.balancePaise)}` : "Home ledger unavailable"}</small></button>
+              <button type="button" className={direction === "office-home" ? "selected" : ""} onClick={() => setDirection("office-home")}><strong>Office&nbsp; → &nbsp;Home</strong><small>{office ? `${office.name} balance: ${rupees(office.balancePaise)}` : "Office ledger unavailable"}</small></button>
+            </div>
+            <label>Amount to Pay (₹)<input inputMode="decimal" value={amount} onChange={(event) => setAmount(event.target.value)} placeholder="e.g. 2000" /></label>
+            <label>Date Cash Paid / Sent<input type="date" max={dateInputValue(new Date())} value={date} onChange={(event) => setDate(event.target.value)} /></label>
+            <label className="cash-transfer-note">Note (Optional)<input value={note} onChange={(event) => setNote(event.target.value)} placeholder="e.g. Cash sent from Home to Office" /></label>
+            <aside className="cash-transfer-preview"><p>Automatic Ledger Entries Created:</p><ol><li>{source?.name ?? "Source"} Books: <strong>Cash Sent to {destination?.name ?? "destination"}</strong><b className="cash-out">−{rupees(String(amountPaise))}</b></li><li>{destination?.name ?? "Destination"} Books: <strong>Cash Received from {source?.name ?? "source"}</strong><b className="cash-in">+{rupees(String(amountPaise))}</b></li></ol></aside>
+            {error && <p className="opening-error" role="alert">{error}</p>}
+            <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit" disabled={saving || userRole === "CEO"}>{saving ? "Saving…" : "Record Transfer"}</button></div>
+          </form>
+        )}
+      </section>
+    </div>
   );
 }
 
@@ -1028,9 +1323,9 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   let content;
   if (route === "vendors") content = <Vendors userRole={user?.role} />;
   else if (route === "exchange") content = <ExchangeForm />;
-  else if (vendorMatch) content = <VendorLedger id={vendorMatch[1]} />;
-  else if (route === "custody") content = <CustodyPage />;
-  else if (route === "cash") content = <CustodyPage cashRegister />;
+  else if (vendorMatch) content = <VendorLedger id={vendorMatch[1]} userRole={user?.role} />;
+  else if (route === "custody") content = <CustodyPage userRole={user?.role} />;
+  else if (route === "cash") content = <CustodyPage cashRegister userRole={user?.role} />;
   else if (route === "exchanges") content = <ExchangesPage dateFilter={dateFilter} onDateFilterChange={setDateFilter} />;
   else if (route === "approvals") content = <PendingFeaturePage title="Approvals" eyebrow="Control" detail="Review adjustment, reversal and cash-count requests." />;
   else if (route === "day-close") content = <PendingFeaturePage title="Day close" eyebrow="Control" detail="Reconcile physical cash counts and close the day." />;

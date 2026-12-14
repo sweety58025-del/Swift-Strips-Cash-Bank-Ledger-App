@@ -445,3 +445,69 @@ test("opens mobile navigation as a drawer and closes after page selection", asyn
   await expect(sidebar).toBeHidden();
   await expect(page.getByRole("heading", { name: "Vendors", exact: true })).toBeVisible();
 });
+
+test("records a vendor opening balance from the Vendors transaction dialog", async ({ page }) => {
+  let submitted: Record<string, unknown> | undefined;
+  await page.route("**/api/custody", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [] }),
+  }));
+  await page.route("**/api/vendors/vendor-1/opening-balance**", async (route) => {
+    if (route.request().method() === "POST") {
+      submitted = route.request().postDataJSON();
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ id: "opening-1", state: "ACTIVE" }) });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ active: null, transfersSentPaise: "0", cashReceivedPaise: "0", currentBalancePaise: "0", priorEntryCount: 0 }),
+    });
+  });
+  await page.goto("/#vendors");
+  await page.getByRole("button", { name: "Record Vendor Transaction" }).click();
+
+  const dialog = page.getByRole("dialog", { name: "Opening Balance" });
+  await expect(dialog.getByText("Vendor Opening Balance")).toBeVisible();
+  await dialog.getByLabel("Vendor").selectOption("vendor-1");
+  await dialog.getByLabel("Opening Amount (₹)").fill("5000");
+  await expect(dialog.getByText("Vendor owes you ₹5,000")).toBeVisible();
+  await dialog.getByRole("button", { name: "Record Opening Balance" }).click();
+
+  await expect.poll(() => submitted?.amountPaise).toBe(500000);
+  expect(submitted?.direction).toBe("TO_TAKE");
+});
+
+test("records an Office/Home transfer from Cash Distribution & Transfers", async ({ page }) => {
+  let submitted: Record<string, unknown> | undefined;
+  await page.route("**/api/custody", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [
+      { id: "home-ledger", name: "Home Custody", balancePaise: "400000" },
+      { id: "office-ledger", name: "Office Cash Box", balancePaise: "250000" },
+      { id: "cash-pool", name: "Cash Pool", balancePaise: "0" },
+    ] }),
+  }));
+  await page.route("**/api/custody/entries", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [] }),
+  }));
+  await page.route("**/api/custody/transfers", async (route) => {
+    submitted = route.request().postDataJSON();
+    await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ linkedRecord: "transfer-1" }) });
+  });
+  await page.goto("/#cash");
+  await page.getByRole("button", { name: "Cash Distribution & Transfers" }).click();
+
+  const dialog = page.getByRole("dialog", { name: "Cash Distribution & Transfers" });
+  await dialog.getByLabel("Amount to Pay (₹)").fill("2000");
+  await expect(dialog.getByText("Home Custody Books:")).toBeVisible();
+  await dialog.getByRole("button", { name: "Record Transfer" }).click();
+
+  await expect.poll(() => submitted?.fromCustodyId).toBe("home-ledger");
+  expect(submitted?.toCustodyId).toBe("office-ledger");
+  expect(submitted?.amountPaise).toBe(200000);
+});

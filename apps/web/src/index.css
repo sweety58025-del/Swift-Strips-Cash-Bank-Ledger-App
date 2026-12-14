@@ -583,3 +583,46 @@ body { background: var(--canvas); color: var(--ink); }
 .opening-form-section{grid-column:1/-1;border-top:1px solid var(--line);padding-top:10px}.opening-form-section>.text-button{min-height:44px}.opening-grid{display:grid;grid-template-columns:1.4fr 1fr 1fr 1.2fr;gap:10px}.opening-grid label{display:grid;gap:5px}
 .modal-actions{grid-column:1/-1;display:flex;justify-content:flex-end;gap:8px}.modal-actions button{min-height:44px}
 @media (max-width:700px){.modal-backdrop{padding:8px}.modal-panel{max-height:calc(100vh - 16px)}.opening-modal-form,.opening-grid{grid-template-columns:1fr}.opening-target-toggle,.opening-direction,.opening-preview,.modal-actions,.opening-form-section{grid-column:1}.opening-direction{grid-template-columns:1fr}.modal-actions{flex-direction:column-reverse}.modal-actions button{width:100%}}
+.opening-balance-modal{width:min(720px,100%)}
+.opening-balance-modal>.panel-heading{padding:18px 26px}
+.opening-balance-modal>.ledger-tabs{padding-inline:26px;background:var(--canvas)}
+.opening-modal-form{padding:18px 26px}
+.opening-intro,.opening-type-label,.opening-preview,.opening-warning,.opening-error,.opening-modal-form>.modal-actions{grid-column:1/-1}
+.opening-intro{margin:0 0 2px;color:var(--muted);font-size:12px;line-height:1.55}
+.opening-modal-form>label,.opening-modal-form>.opening-new-vendor{grid-column:1/-1}
+.opening-modal-form .opening-direction{margin-bottom:2px}
+.opening-direction button.selected.take{border-color:#14834b;background:#e8faf1;color:#075b3d;box-shadow:inset 0 0 0 1px #14834b}
+.opening-direction button.selected.pay{border-color:#f97316;background:#fff3e8;color:#8a3c00;box-shadow:inset 0 0 0 1px #f97316}
+.opening-type-label{margin-bottom:-7px;color:var(--muted);font-size:11px;font-weight:700}
+.opening-new-vendor{justify-self:end;min-height:44px;color:#0055ff}
+.opening-preview{padding:15px 17px;border:1px solid var(--line);background:var(--canvas);color:var(--ink)}
+.opening-preview .eyebrow{margin:0 0 7px;color:var(--muted);font-size:11px}
+.opening-preview dl{grid-template-columns:1fr auto;gap:8px;margin:0 0 10px;font-size:12px}
+.opening-preview dt{color:var(--muted)}
+.opening-preview dd{color:var(--ink);font-variant-numeric:tabular-nums}
+.opening-preview>strong{display:block;color:var(--ink);font-size:12px}
+.opening-preview>strong.owed-to-you{color:#14834b}
+.opening-preview>strong.payable{color:#c45c0a}
+.opening-warning{margin:0;padding:10px 12px;border:1px solid #e8ad41;border-radius:8px;background:#fff8e8;color:#744d00;font-size:11px}
+.opening-error{margin:0;color:#b42318;font-size:11px}
+.opening-tab-link{display:grid;justify-items:start;gap:12px;padding:24px 26px}
+.cash-transfer-modal{width:min(720px,100%)}
+.cash-transfer-modal>.panel-heading{padding:18px 26px}
+.cash-transfer-modal>.ledger-tabs{padding-inline:26px;background:var(--canvas)}
+.cash-transfer-form{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:18px 26px}
+.cash-transfer-intro,.cash-transfer-directions,.cash-transfer-note,.cash-transfer-preview,.cash-transfer-form>.opening-error,.cash-transfer-form>.modal-actions{grid-column:1/-1}
+.cash-transfer-intro{margin:0 0 2px;color:var(--muted);font-size:12px;line-height:1.55}
+.cash-transfer-form label{display:grid;gap:6px;color:var(--muted);font-size:11px;font-weight:700}
+.cash-transfer-form input{height:46px;border:1px solid var(--line);border-radius:8px;padding:0 11px;background:var(--surface);color:var(--ink);font-size:13px}
+.cash-transfer-directions{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.cash-transfer-directions button{display:grid;gap:6px;min-height:78px;padding:13px 15px;border:1px solid var(--line);border-radius:9px;background:var(--surface);color:var(--ink);text-align:left}
+.cash-transfer-directions button.selected{border-color:var(--navy);background:var(--navy);color:#fff}
+.cash-transfer-directions small{color:var(--muted);font-size:11px}
+.cash-transfer-directions button.selected small{color:#dbe5f3}
+.cash-transfer-preview{padding:14px 16px;border:1px solid var(--line);border-radius:9px;background:var(--canvas);font-size:12px}
+.cash-transfer-preview p{margin:0 0 8px}
+.cash-transfer-preview ol{display:grid;gap:6px;margin:0;padding-left:22px}
+.cash-transfer-preview li{position:relative;padding-right:75px}
+.cash-transfer-preview b{position:absolute;right:0;font-variant-numeric:tabular-nums}
+.cash-out{color:#c45c0a}.cash-in{color:#14834b}
+@media(max-width:700px){.opening-balance-modal>.panel-heading,.opening-balance-modal>.ledger-tabs,.opening-modal-form,.cash-transfer-modal>.panel-heading,.cash-transfer-modal>.ledger-tabs,.cash-transfer-form{padding-inline:14px}.cash-transfer-form{grid-template-columns:1fr}.cash-transfer-intro,.cash-transfer-directions,.cash-transfer-note,.cash-transfer-preview,.cash-transfer-form>.opening-error,.cash-transfer-form>.modal-actions{grid-column:1}.cash-transfer-directions{grid-template-columns:1fr}.opening-modal-form>label,.opening-modal-form>.opening-new-vendor,.opening-intro,.opening-type-label,.opening-preview,.opening-warning,.opening-error,.opening-modal-form>.modal-actions{grid-column:1}}
