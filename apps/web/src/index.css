@@ -589,7 +589,8 @@ body { background: var(--canvas); color: var(--ink); }
 .opening-modal-form{padding:18px 26px}
 .opening-intro,.opening-type-label,.opening-preview,.opening-warning,.opening-error,.opening-modal-form>.modal-actions{grid-column:1/-1}
 .opening-intro{margin:0 0 2px;color:var(--muted);font-size:12px;line-height:1.55}
-.opening-modal-form>label,.opening-modal-form>.opening-new-vendor{grid-column:1/-1}
+.opening-modal-form:not(.transaction-modal-form)>label,.opening-modal-form>.opening-new-vendor{grid-column:1/-1}
+.transaction-modal-form>.opening-note{grid-column:1/-1}
 .opening-modal-form .opening-direction{margin-bottom:2px}
 .opening-direction button.selected.take{border-color:#14834b;background:#e8faf1;color:#075b3d;box-shadow:inset 0 0 0 1px #14834b}
 .opening-direction button.selected.pay{border-color:#f97316;background:#fff3e8;color:#8a3c00;box-shadow:inset 0 0 0 1px #f97316}

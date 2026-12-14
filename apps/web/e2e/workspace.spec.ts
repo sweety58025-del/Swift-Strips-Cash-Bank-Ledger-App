@@ -533,6 +533,10 @@ test("records a manual vendor bill from Single Ledger Entry", async ({ page }) =
   await page.getByRole("dialog").getByRole("button", { name: "Single Ledger Entry" }).click();
 
   const dialog = page.getByRole("dialog", { name: "Single Ledger Entry" });
+  const form = dialog.locator("form.transaction-modal-form");
+  await expect.poll(() => form.evaluate((element) => getComputedStyle(element).gridTemplateColumns.split(" ").length)).toBe(2);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect.poll(() => form.evaluate((element) => getComputedStyle(element).gridTemplateColumns.split(" ").length)).toBe(1);
   await dialog.getByLabel("Vendor", { exact: true }).selectOption("vendor-1");
   await dialog.getByLabel("Entry type").selectOption("VENDOR_BILL");
   await dialog.getByLabel("Amount (₹)").fill("1250.50");

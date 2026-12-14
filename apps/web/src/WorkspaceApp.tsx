@@ -659,7 +659,7 @@ function OpeningBalanceModal({
           <button type="button" className={tab === "opening" ? "active" : ""} onClick={() => setTab("opening")}>Opening Balance</button>
         </div>
         {tab === "single" ? (
-          <form className="opening-modal-form" onSubmit={submitSingle}>
+          <form className="opening-modal-form transaction-modal-form" onSubmit={submitSingle}>
             <label>Vendor<select aria-label="Vendor" value={vendorId} onChange={(event) => setVendorId(event.target.value)} required><option value="">Select vendor</option>{vendors.map((vendor) => <option value={vendor.id} key={vendor.id}>{vendor.name}</option>)}</select></label>
             <label>Entry type<select aria-label="Entry type" value={singleKind} onChange={(event) => setSingleKind(event.target.value as typeof singleKind)}><option value="BANK_PAYMENT">Bank payment to vendor</option><option value="CASH_RECEIPT">Cash received from vendor</option><option value="CASH_PAYMENT">Cash payment to vendor</option><option value="VENDOR_BILL">Vendor bill / value owed</option></select></label>
             <label>Date<input type="date" value={singleDate} onChange={(event) => setSingleDate(event.target.value)} required /></label>
@@ -674,7 +674,7 @@ function OpeningBalanceModal({
             <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Record ledger entry"}</button></div>
           </form>
         ) : tab === "swap" ? (
-          <form className="opening-modal-form" onSubmit={submitSwap}>
+          <form className="opening-modal-form transaction-modal-form" onSubmit={submitSwap}>
             <p className="opening-intro">Link the bank payment and cash received as one barter exchange. Cash may be split now or left unallocated for later.</p>
             <label>Vendor<select value={vendorId} onChange={(event) => setVendorId(event.target.value)} required><option value="">Select vendor</option>{vendors.map((vendor) => <option value={vendor.id} key={vendor.id}>{vendor.name}</option>)}</select></label>
             <label>Company bank account<select value={swapBankAccountId} onChange={(event) => setSwapBankAccountId(event.target.value)} required><option value="">{loadingAccounts ? "Loading bank accounts…" : "Select bank account"}</option>{bankAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {account.bankName} •••• {account.accountNoLast4}</option>)}</select></label>
