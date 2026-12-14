@@ -5,12 +5,15 @@ export function toPaise(value: LedgerAmount): bigint {
 }
 
 export function vendorNet(
+  openingSignedPaise: LedgerAmount,
   transfersPaise: LedgerAmount[],
   receiptsPaise: LedgerAmount[],
 ): bigint {
+  const opening = toPaise(openingSignedPaise);
   const transfers = transfersPaise.reduce<bigint>((sum, amount) => sum + toPaise(amount), 0n);
   const receipts = receiptsPaise.reduce<bigint>((sum, amount) => sum + toPaise(amount), 0n);
-  return receipts - transfers;
+  // Existing convention: net = receipts - transfers. To Take is negative; To Pay is positive.
+  return opening + receipts - transfers;
 }
 
 export function describeVendorBalance(netPaise: bigint): string {
@@ -37,4 +40,21 @@ export function formatInr(amountPaise: bigint): string {
   if (leading) lastThree = `${leading.replace(/\B(?=(\d{2})+(?!\d))/g, ",")},${lastThree}`;
   const exact = paise === 0n ? `₹${lastThree}` : `₹${lastThree}.${paise.toString().padStart(2, "0")}`;
   return isNegative ? `-${exact}` : exact;
+}
+
+export type OpeningDirection = "TO_TAKE" | "TO_PAY";
+
+export function openingSignedPaise(direction: OpeningDirection, amountPaise: bigint): bigint {
+  if (amountPaise < 0n) throw new Error("Opening balance amount must be positive");
+  // Single sign-mapping helper: TO_TAKE is negative and TO_PAY is positive.
+  return direction === "TO_TAKE" ? amountPaise * -1n : amountPaise;
+}
+
+export function previewVendorNet(
+  direction: OpeningDirection,
+  amountPaise: bigint,
+  transfersPaise: bigint,
+  receiptsPaise: bigint,
+): bigint {
+  return vendorNet(openingSignedPaise(direction, amountPaise), [transfersPaise], [receiptsPaise]);
 }
