@@ -65,6 +65,14 @@ describe("server role permissions", () => {
     expect(forbiddenSplit.status).toBe(403);
   });
 
+  it("restricts vendor bank detail editing for a CEO", async () => {
+    const forbidden = await request(app)
+      .post("/vendors/vendor-a/bank-details")
+      .set("x-test-role", "CEO")
+      .send({});
+    expect(forbidden.status).toBe(403);
+  });
+
   it("allows CEO to view, but refuses entry creation", async () => {
     const dashboard = await request(app).get("/dashboard/summary").set("x-test-role", "CEO");
     expect(dashboard.status).toBe(200);

@@ -157,7 +157,7 @@ test("adds a vendor when only the name is provided", async ({ page }) => {
   expect(submitted).toMatchObject({ name: "Name Only Supplier" });
 });
 
-test("explains when exchange dropdown data is missing from the connected database", async ({ page }) => {
+test("explains when vendor data is missing and keeps company bank selection optional", async ({ page }) => {
   await page.unroute("**/api/vendors");
   await page.route("**/api/vendors", (route) => route.fulfill({
     status: 200,
@@ -179,7 +179,7 @@ test("explains when exchange dropdown data is missing from the connected databas
   await expect(page.getByLabel("Vendor")).toContainText("No vendors configured");
   await expect(page.getByText("Add a vendor or import the approved vendor workbook")).toBeVisible();
   await expect(page.getByLabel("Company bank account")).toContainText("No company accounts configured");
-  await expect(page.getByText("An Owner must configure a company bank account before exchanges can be recorded.")).toBeVisible();
+  await expect(page.getByText("Optional. Transfers can be recorded without linking a company bank account.")).toBeVisible();
 });
 
 test("saves the transfer and cash distribution through one exchange request", async ({ page }) => {
@@ -548,6 +548,35 @@ test("records a manual vendor bill from Single Ledger Entry", async ({ page }) =
   expect(submitted?.reference).toBe("BILL-12");
 });
 
+test("records a bank payment from Single Ledger Entry without selecting a company bank", async ({ page }) => {
+  let submitted: Record<string, unknown> | undefined;
+  await page.route("**/api/custody", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [] }),
+  }));
+  await page.route("**/api/bank-accounts", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [] }),
+  }));
+  await page.route("**/api/exchanges", async (route) => {
+    submitted = route.request().postDataJSON();
+    await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ id: "exchange-2" }) });
+  });
+  await page.goto("/#vendors");
+  await page.getByRole("button", { name: "Record Vendor Transaction" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Single Ledger Entry" }).click();
+  const dialog = page.getByRole("dialog", { name: "Single Ledger Entry" });
+  await dialog.getByLabel("Vendor", { exact: true }).selectOption("vendor-1");
+  await dialog.getByLabel("Amount (₹)").fill("950");
+  await dialog.getByLabel("UTR / reference").fill("UTR987654");
+  await dialog.getByRole("button", { name: "Record ledger entry" }).click();
+
+  await expect.poll(() => submitted?.amountPaise).toBe(95000);
+  expect(submitted).not.toHaveProperty("bankAccountId");
+});
+
 test("records a barter exchange with a partially allocated receipt", async ({ page }) => {
   let submitted: {
     receipt?: {
@@ -639,6 +668,45 @@ test("shows vendor ledger balance summaries and actionable record buttons", asyn
   await expect(page.locator(".vendor-accounting-summary")).toContainText("₹2,000");
   await page.getByRole("button", { name: "Record cash" }).click();
   await expect(page.getByRole("dialog", { name: "Single Ledger Entry" })).toBeVisible();
+});
+
+test("adds vendor bank details after vendor creation", async ({ page }) => {
+  let submitted: Record<string, unknown> | undefined;
+  await page.route("**/api/vendors/vendor-1/ledger", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({
+      vendor: {
+        id: "vendor-1",
+        name: "Example Supplier",
+        status: "ACTIVE",
+        accountNoLast4: null,
+        phone: "9876543210",
+        bankHolder: null,
+        bankName: null,
+        ifsc: null,
+        statusText: "Settled",
+      },
+      lines: [],
+      runningPaise: "0",
+      summary: { balancePaise: "0", bankPaidPaise: "0", cashPaidPaise: "0", vendorBillsPaise: "0", cashReceivedPaise: "0" },
+    }),
+  }));
+  await page.route("**/api/vendors/vendor-1/bank-details", async (route) => {
+    submitted = route.request().postDataJSON();
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ id: "vendor-bank-1", accountNoLast4: "9012" }) });
+  });
+  await page.goto("/#vendor/vendor-1");
+  await page.getByRole("button", { name: "Add bank details" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add bank details" });
+  await dialog.getByLabel("Account holder").fill("Example Holder");
+  await dialog.getByLabel("Bank name").fill("Example Bank");
+  await dialog.getByLabel("Account number").fill("123456789012");
+  await dialog.getByLabel("IFSC").fill("ABCD0123456");
+  await dialog.getByRole("button", { name: "Save bank details" }).click();
+
+  await expect.poll(() => submitted?.accountNo).toBe("123456789012");
+  expect(submitted).toMatchObject({ bankHolder: "Example Holder", bankName: "Example Bank", ifsc: "ABCD0123456" });
 });
 
 test("allocates existing unallocated cash to Office and Home", async ({ page }) => {

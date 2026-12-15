@@ -51,6 +51,118 @@ function mockDatabase() {
 }
 
 describe("writes against the migrated vendor schema", () => {
+  it("adds vendor bank details after vendor creation without returning account numbers", async () => {
+    process.env.VENDOR_ACCOUNT_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
+    process.env.VENDOR_ACCOUNT_HASH_SALT = "test-hash-salt-long-enough";
+    clientQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('SELECT "id" FROM "Vendor" WHERE')) {
+        return { rows: [{ id: "vendor-1" }], rowCount: 1 };
+      }
+      if (sql.includes('SELECT "id","accountNoEncrypted"')) {
+        return { rows: [], rowCount: 0 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    vi.spyOn(pool, "connect").mockResolvedValue({ query: clientQuery, release: vi.fn() } as never);
+
+    const response = await request(app).post("/vendors/vendor-1/bank-details").set("x-test-role", "OWNER").send({
+      bankHolder: "Example Holder",
+      bankName: "Example Bank",
+      accountNo: "123456789012",
+      ifsc: "ABCD0123456",
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.body.accountNoLast4).toBe("9012");
+    expect(JSON.stringify(response.body)).not.toContain("123456789012");
+    const accountInsert = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "VendorBankAccount"'));
+    expect(accountInsert?.[1][5]).toBe("123456789012".slice(-4));
+    expect(String(accountInsert?.[1][3])).toMatch(/^enc:v1:/);
+    expect(clientQuery.mock.calls.some(([sql]) => String(sql).includes("UPDATE \"Vendor\" SET \"legalName\""))).toBe(true);
+    expect(clientQuery.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true);
+  });
+
+  it("keeps the existing vendor account number when editing only bank details", async () => {
+    clientQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('SELECT "id" FROM "Vendor" WHERE')) {
+        return { rows: [{ id: "vendor-1" }], rowCount: 1 };
+      }
+      if (sql.includes('SELECT "id","accountNoEncrypted"')) {
+        return {
+          rows: [{ id: "vendor-bank-1", accountNoEncrypted: "enc:v1:existing", accountNoHash: "existing-hash", accountNoLast4: "9012" }],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    vi.spyOn(pool, "connect").mockResolvedValue({ query: clientQuery, release: vi.fn() } as never);
+
+    const response = await request(app).post("/vendors/vendor-1/bank-details").set("x-test-role", "ACCOUNTS").send({
+      bankHolder: "Updated Holder",
+      bankName: "Updated Bank",
+      ifsc: "ABCD0123456",
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.body.accountNoLast4).toBe("9012");
+    const accountUpdate = clientQuery.mock.calls.find(([sql]) => String(sql).includes('UPDATE "VendorBankAccount" SET "bankName"'));
+    expect(accountUpdate?.[1]).toContain("enc:v1:existing");
+    expect(accountUpdate?.[1]).toContain("existing-hash");
+    expect(accountUpdate?.[1]).toContain("9012");
+    expect(clientQuery.mock.calls.some(([sql]) => String(sql).includes('SELECT "id" FROM "VendorBankAccount" WHERE "ifsc"'))).toBe(false);
+  });
+
+  it("records an exchange when neither bank account is configured", async () => {
+    clientQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('SELECT v."status",account."id"')) {
+        return { rows: [{ status: "ACTIVE", vendorBankAccountId: null }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    vi.spyOn(pool, "connect").mockResolvedValue({ query: clientQuery, release: vi.fn() } as never);
+    vi.spyOn(pool, "query").mockResolvedValue({ rows: [], rowCount: 0 } as never);
+
+    const response = await request(app).post("/exchanges").set("x-test-role", "OWNER").send({
+      vendorId: "vendor-1",
+      date: "2026-12-10",
+      amountPaise: 10000,
+      utr: "UTR123456",
+      purpose: "Supplies",
+      idempotencyKey: "00000000-0000-4000-8000-000000000008",
+    });
+
+    expect(response.status).toBe(201);
+    const transferInsert = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "BankTransfer"'));
+    expect(transferInsert?.[1][2]).toBeNull();
+    expect(transferInsert?.[1][3]).toBeNull();
+    expect(clientQuery.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true);
+  });
+
+  it("records a transfer without company or vendor bank accounts", async () => {
+    clientQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('SELECT v."status",account."id"')) {
+        return { rows: [{ status: "ACTIVE", vendorBankAccountId: null }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    vi.spyOn(pool, "connect").mockResolvedValue({ query: clientQuery, release: vi.fn() } as never);
+    vi.spyOn(pool, "query").mockResolvedValue({ rows: [], rowCount: 0 } as never);
+
+    const response = await request(app).post("/transfers").set("x-test-role", "ACCOUNTS").send({
+      vendorId: "vendor-1",
+      date: "2026-12-10",
+      amountPaise: 10000,
+      utr: "UTR123456",
+      purpose: "Supplies",
+      idempotencyKey: "00000000-0000-4000-8000-000000000010",
+    });
+
+    expect(response.status).toBe(201);
+    const transferInsert = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "BankTransfer"'));
+    expect(transferInsert?.[1][2]).toBeNull();
+    expect(transferInsert?.[1][3]).toBeNull();
+  });
+
   it("records a cash vendor payment in both ledgers transactionally", async () => {
     clientQuery.mockImplementation(async (sql: string) => {
       if (sql.includes('SELECT "status" FROM "Vendor"')) {

@@ -220,8 +220,8 @@ model BankAccount {
 model BankTransfer {
   id                  String             @id @default(cuid())
   vendorId            String
-  vendorBankAccountId String
-  bankAccountId       String
+  vendorBankAccountId String?
+  bankAccountId       String?
   userId              String
   date                DateTime
   amountPaise         BigInt
@@ -239,8 +239,8 @@ model BankTransfer {
   createdAt           DateTime           @default(now())
   updatedAt           DateTime           @updatedAt
   vendor              Vendor             @relation(fields: [vendorId], references: [id])
-  vendorBankAccount   VendorBankAccount  @relation(fields: [vendorBankAccountId], references: [id])
-  bankAccount         BankAccount        @relation(fields: [bankAccountId], references: [id])
+  vendorBankAccount   VendorBankAccount? @relation(fields: [vendorBankAccountId], references: [id])
+  bankAccount         BankAccount?       @relation(fields: [bankAccountId], references: [id])
   user                User               @relation(fields: [userId], references: [id])
 
   @@unique([bankAccountId, utr])

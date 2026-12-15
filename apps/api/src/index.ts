@@ -837,6 +837,79 @@ app.post("/vendors", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   }
 });
 
+app.post("/vendors/:id/bank-details", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
+  const parsed = z.object({
+    bankHolder: z.string().trim().max(120).optional().default(""),
+    bankName: z.string().trim().min(1).max(120),
+    accountNo: z.string().trim().optional().default("").refine((value) => value === "" || /^[0-9]{9,18}$/.test(value), "Account number must contain 9 to 18 digits"),
+    ifsc: z.string().trim().transform((value) => value.toUpperCase()).refine((value) => /^[A-Z]{4}0[A-Z0-9]{6}$/.test(value), "IFSC is invalid"),
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  const data = parsed.data;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const vendor = await client.query(`SELECT "id" FROM "Vendor" WHERE "id"=$1 FOR UPDATE`, [req.params.id]);
+    if (!vendor.rowCount) throw new Error("Vendor not found");
+    const current = await client.query(`
+      SELECT "id","accountNoEncrypted","accountNoHash","accountNoLast4"
+      FROM "VendorBankAccount" WHERE "vendorId"=$1
+      ORDER BY "isDefault" DESC,"active" DESC,"createdAt" LIMIT 1 FOR UPDATE
+    `, [req.params.id]);
+    if (!data.accountNo && !current.rowCount) throw new Error("Account number is required when adding bank details");
+    const accountNoHash = data.accountNo ? hashVendorAccountNo(data.accountNo) : current.rows[0].accountNoHash;
+    const accountNoEncrypted = data.accountNo ? encryptVendorAccountNo(data.accountNo) : current.rows[0].accountNoEncrypted;
+    const accountNoLast4 = data.accountNo ? data.accountNo.slice(-4) : current.rows[0].accountNoLast4;
+    if (data.accountNo) {
+      const duplicate = await client.query(`
+        SELECT "id" FROM "VendorBankAccount"
+        WHERE "ifsc"=$1 AND "accountNoHash"=$2 AND "id"<>COALESCE($3,'')
+      `, [data.ifsc, accountNoHash, current.rows[0]?.id ?? null]);
+      if (duplicate.rowCount) throw new Error("This bank account is already assigned to another vendor");
+    }
+    await client.query(`UPDATE "Vendor" SET "legalName"=$2,"updatedAt"=CURRENT_TIMESTAMP WHERE "id"=$1`, [
+      req.params.id, data.bankHolder || null,
+    ]);
+    let accountId: string;
+    if (current.rowCount) {
+      accountId = current.rows[0].id;
+      await client.query(`
+        UPDATE "VendorBankAccount" SET "bankName"=$2,"accountNoEncrypted"=$3,"accountNoHash"=$4,
+          "accountNoLast4"=$5,"ifsc"=$6,"isDefault"=true,"active"=true,"updatedAt"=CURRENT_TIMESTAMP
+        WHERE "id"=$1
+      `, [accountId, data.bankName, accountNoEncrypted, accountNoHash, accountNoLast4, data.ifsc]);
+      await client.query(`UPDATE "VendorBankAccount" SET "isDefault"=false WHERE "vendorId"=$1 AND "id"<>$2`, [
+        req.params.id, accountId,
+      ]);
+    } else {
+      accountId = `vendor-bank-${randomUUID()}`;
+      await client.query(`
+        INSERT INTO "VendorBankAccount" (
+          "id","vendorId","label","bankName","accountNoEncrypted","accountNoHash","accountNoLast4",
+          "ifsc","isDefault","active","createdAt","updatedAt"
+        ) VALUES ($1,$2,'Primary',$3,$4,$5,$6,$7,true,true,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+      `, [accountId, req.params.id, data.bankName, accountNoEncrypted, accountNoHash, accountNoLast4, data.ifsc]);
+    }
+    await client.query(`
+      INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","afterJson","ip","timestamp")
+      VALUES (gen_random_uuid()::text,$1,'UPDATE_VENDOR_BANK_DETAILS','VendorBankAccount',$2,$3,$4,CURRENT_TIMESTAMP)
+    `, [
+      req.user?.id ?? null, accountId,
+      JSON.stringify({ vendorId: req.params.id, bankHolder: data.bankHolder || null, bankName: data.bankName, accountNoLast4, ifsc: data.ifsc }),
+      req.ip ?? null,
+    ]);
+    await client.query("COMMIT");
+    return res.json({ id: accountId, accountNoLast4 });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    const message = error instanceof Error ? error.message : "Unable to update vendor bank details";
+    return res.status(message.startsWith("This bank account") ? 409 : message === "Vendor not found" ? 404 : 400)
+      .json({ error: message });
+  } finally {
+    client.release();
+  }
+});
+
 async function openingPreview(poolOrClient: pg.Pool | pg.PoolClient, vendorId: string, asOfDate?: string) {
   const opening = (await poolOrClient.query(
     `SELECT "direction","amountPaise","asOfDate","note","id","state" FROM "OpeningBalance"
@@ -950,7 +1023,7 @@ app.post("/opening-balances/:id/approve", requireRole("OWNER"), async (req, res)
 
 app.get("/vendors/:id/ledger", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
   const vendor = (await pool.query(`
-    SELECT v."id",v."displayName" AS name,v."status",account."accountNoLast4",v."phone",account."bankName",account."ifsc"
+    SELECT v."id",v."displayName" AS name,v."status",account."accountNoLast4",v."phone",v."legalName" AS "bankHolder",account."bankName",account."ifsc"
     FROM "Vendor" v
     LEFT JOIN LATERAL (
       SELECT a."accountNoLast4",a."bankName",a."ifsc" FROM "VendorBankAccount" a
@@ -1007,14 +1080,16 @@ app.get("/vendors/:id/ledger", requireRole("OWNER", "CEO", "ACCOUNTS"), async (r
   });
 });
 
-const transferSchema = z.object({ vendorId: z.string(), date: z.string(), amountPaise: z.number().int().positive(), utr: z.string().min(6), bankAccountId: z.string(), purpose: z.string().min(1), invoiceNo: z.string().optional(), idempotencyKey: z.string().uuid() });
+const transferSchema = z.object({ vendorId: z.string(), date: z.string(), amountPaise: z.number().int().positive(), utr: z.string().min(6), bankAccountId: z.string().min(1).optional(), purpose: z.string().min(1), invoiceNo: z.string().optional(), idempotencyKey: z.string().uuid() });
 app.post("/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   const parsed = transferSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    const duplicate = await client.query(`SELECT "id" FROM "BankTransfer" WHERE "bankAccountId"=$1 AND "utr"=$2`, [parsed.data.bankAccountId, parsed.data.utr]);
+    const duplicate = parsed.data.bankAccountId
+      ? await client.query(`SELECT "id" FROM "BankTransfer" WHERE "bankAccountId"=$1 AND "utr"=$2`, [parsed.data.bankAccountId, parsed.data.utr])
+      : { rowCount: 0 };
     if (duplicate.rowCount) throw new Error("Duplicate UTR for this bank account");
     const vendor = await client.query(`
       SELECT v."status",account."id" AS "vendorBankAccountId"
@@ -1029,10 +1104,13 @@ app.post("/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
     if (!vendor.rowCount) throw new Error("Vendor not found");
     if (vendor.rows[0].status === "DISPUTED" || vendor.rows[0].status === "BLOCKED") throw new Error("Vendor is disputed or blocked");
     if (vendor.rows[0].status === "NEEDS_REVIEW") throw new Error("Vendor must be reviewed before transfers");
-    if (!vendor.rows[0].vendorBankAccountId) throw new Error("Vendor has no active bank account");
+    if (parsed.data.bankAccountId) {
+      const bankAccount = await client.query(`SELECT "id" FROM "BankAccount" WHERE "id"=$1 AND "active"=true`, [parsed.data.bankAccountId]);
+      if (!bankAccount.rowCount) throw new Error("Company bank account not found or inactive");
+    }
     const id = `transfer-${randomUUID()}`;
     await client.query(`INSERT INTO "BankTransfer" ("id","vendorId","vendorBankAccountId","bankAccountId","userId","date","amountPaise","utr","purpose","invoiceNo","state","idempotencyKey","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'POSTED',$11,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
-      [id, parsed.data.vendorId, vendor.rows[0].vendorBankAccountId, parsed.data.bankAccountId, req.user?.id ?? "seed-owner", parsed.data.date, parsed.data.amountPaise, parsed.data.utr, parsed.data.purpose, parsed.data.invoiceNo ?? null, parsed.data.idempotencyKey]);
+      [id, parsed.data.vendorId, vendor.rows[0].vendorBankAccountId ?? null, parsed.data.bankAccountId ?? null, req.user?.id ?? "seed-owner", parsed.data.date, parsed.data.amountPaise, parsed.data.utr, parsed.data.purpose, parsed.data.invoiceNo ?? null, parsed.data.idempotencyKey]);
     await client.query("COMMIT");
     await audit(req.user?.id, "CREATE_TRANSFER", "BankTransfer", id, null, parsed.data, req.ip);
     res.status(201).json({ id });
@@ -1250,7 +1328,7 @@ const exchangeSchema = z.object({
   }),
   amountPaise: z.number().int().positive(),
   utr: z.string().trim().min(6),
-  bankAccountId: z.string().min(1),
+  bankAccountId: z.string().min(1).optional(),
   purpose: z.string().trim().min(1),
   idempotencyKey: z.string().uuid(),
   receipt: z.object({
@@ -1284,10 +1362,12 @@ app.post("/exchanges", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    const duplicate = await client.query(
-      `SELECT "id" FROM "BankTransfer" WHERE "bankAccountId"=$1 AND "utr"=$2`,
-      [data.bankAccountId, data.utr],
-    );
+    const duplicate = data.bankAccountId
+      ? await client.query(
+        `SELECT "id" FROM "BankTransfer" WHERE "bankAccountId"=$1 AND "utr"=$2`,
+        [data.bankAccountId, data.utr],
+      )
+      : { rowCount: 0 };
     if (duplicate.rowCount) throw new Error("Duplicate UTR for this bank account");
 
     const vendor = await client.query(`
@@ -1307,13 +1387,13 @@ app.post("/exchanges", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
     if (vendor.rows[0].status === "NEEDS_REVIEW") {
       throw new Error("Vendor must be reviewed before transfers");
     }
-    if (!vendor.rows[0].vendorBankAccountId) throw new Error("Vendor has no active bank account");
-
-    const companyBankAccount = await client.query(
-      `SELECT "id" FROM "BankAccount" WHERE "id"=$1 AND "active"=true`,
-      [data.bankAccountId],
-    );
-    if (!companyBankAccount.rowCount) throw new Error("Company bank account not found or inactive");
+    if (data.bankAccountId) {
+      const companyBankAccount = await client.query(
+        `SELECT "id" FROM "BankAccount" WHERE "id"=$1 AND "active"=true`,
+        [data.bankAccountId],
+      );
+      if (!companyBankAccount.rowCount) throw new Error("Company bank account not found or inactive");
+    }
 
     const receiptId = data.receipt ? `receipt-${randomUUID()}` : null;
     if (data.receipt) {
@@ -1332,7 +1412,7 @@ app.post("/exchanges", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
         "utr","purpose","state","idempotencyKey","createdAt","updatedAt"
       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'POSTED',$10,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
     `, [
-      transferId, data.vendorId, vendor.rows[0].vendorBankAccountId, data.bankAccountId,
+      transferId, data.vendorId, vendor.rows[0].vendorBankAccountId ?? null, data.bankAccountId ?? null,
       req.user?.id ?? "seed-owner", data.date, data.amountPaise, data.utr, data.purpose,
       data.idempotencyKey,
     ]);

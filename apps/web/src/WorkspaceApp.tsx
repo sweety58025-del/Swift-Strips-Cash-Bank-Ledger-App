@@ -451,13 +451,14 @@ function OpeningBalanceModal({
   const [loadingAccounts, setLoadingAccounts] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [bankAccountsWarning, setBankAccountsWarning] = useState("");
 
   useEffect(() => {
     void Promise.allSettled([api("/api/custody"), api("/api/bank-accounts")]).then(([custodyResult, bankResult]) => {
       if (custodyResult.status === "fulfilled") setAccounts(custodyResult.value.items);
       else setError(custodyResult.reason instanceof Error ? custodyResult.reason.message : "Unable to load cash ledgers");
       if (bankResult.status === "fulfilled") setBankAccounts(bankResult.value.items);
-      else setError(bankResult.reason instanceof Error ? bankResult.reason.message : "Unable to load company bank accounts");
+      else setBankAccountsWarning("Company bank accounts could not be loaded. You can still record the entry without linking one.");
     }).finally(() => setLoadingAccounts(false));
   }, []);
 
@@ -526,15 +527,16 @@ function OpeningBalanceModal({
     try {
       const idempotencyKey = crypto.randomUUID();
       if (singleKind === "BANK_PAYMENT") {
-        if (!singleBankAccountId || singleReference.trim().length < 6) {
-          setError("Select a company bank account and enter a UTR with at least six characters.");
+        if (singleReference.trim().length < 6) {
+          setError("Enter a UTR or reference with at least six characters.");
           return;
         }
         await api("/api/exchanges", {
           method: "POST",
           body: JSON.stringify({
             vendorId, date: singleDate, amountPaise: singleAmountPaise, utr: singleReference.trim(),
-            bankAccountId: singleBankAccountId, purpose: singleNote.trim() || "Vendor payment", idempotencyKey,
+            ...(singleBankAccountId ? { bankAccountId: singleBankAccountId } : {}),
+            purpose: singleNote.trim() || "Vendor payment", idempotencyKey,
           }),
         });
       } else if (singleKind === "CASH_RECEIPT") {
@@ -569,8 +571,8 @@ function OpeningBalanceModal({
   async function submitSwap(event: FormEvent) {
     event.preventDefault();
     setError("");
-    if (!vendorId || !swapBankAccountId || swapAmountPaise <= 0 || swapUtr.trim().length < 6) {
-      setError("Select a vendor and bank account, enter a transfer amount, and provide a UTR with at least six characters.");
+    if (!vendorId || swapAmountPaise <= 0 || swapUtr.trim().length < 6) {
+      setError("Select a vendor, enter a transfer amount, and provide a UTR with at least six characters.");
       return;
     }
     if (swapReceipt && swapReceiptPaise <= 0) {
@@ -593,7 +595,8 @@ function OpeningBalanceModal({
         method: "POST",
         body: JSON.stringify({
           vendorId, date: swapDate, amountPaise: swapAmountPaise, utr: swapUtr.trim(),
-          bankAccountId: swapBankAccountId, purpose: swapNote.trim() || "Barter exchange",
+          ...(swapBankAccountId ? { bankAccountId: swapBankAccountId } : {}),
+          purpose: swapNote.trim() || "Barter exchange",
           idempotencyKey: crypto.randomUUID(),
           ...(swapReceiptPaise > 0 ? {
             receipt: {
@@ -664,7 +667,7 @@ function OpeningBalanceModal({
             <label>Entry type<select aria-label="Entry type" value={singleKind} onChange={(event) => setSingleKind(event.target.value as typeof singleKind)}><option value="BANK_PAYMENT">Bank payment to vendor</option><option value="CASH_RECEIPT">Cash received from vendor</option><option value="CASH_PAYMENT">Cash payment to vendor</option><option value="VENDOR_BILL">Vendor bill / value owed</option></select></label>
             <label>Date<input type="date" value={singleDate} onChange={(event) => setSingleDate(event.target.value)} required /></label>
             <label>Amount (₹)<input aria-label="Amount (₹)" inputMode="decimal" value={singleAmount} onChange={(event) => setSingleAmount(event.target.value)} placeholder="e.g. 5000.00" required /></label>
-            {singleKind === "BANK_PAYMENT" && <label>Company bank account<select value={singleBankAccountId} onChange={(event) => setSingleBankAccountId(event.target.value)} required><option value="">{loadingAccounts ? "Loading bank accounts…" : "Select bank account"}</option>{bankAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {account.bankName} •••• {account.accountNoLast4}</option>)}</select></label>}
+            {singleKind === "BANK_PAYMENT" && <label>Company bank account (optional)<select value={singleBankAccountId} onChange={(event) => setSingleBankAccountId(event.target.value)}><option value="">{loadingAccounts ? "Loading bank accounts…" : "No bank account selected"}</option>{bankAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {account.bankName} •••• {account.accountNoLast4}</option>)}</select>{bankAccountsWarning && <small className="exchange-option-help">{bankAccountsWarning}</small>}</label>}
             {singleKind === "CASH_PAYMENT" && <label>Cash paid from<select value={singleCustodyId} onChange={(event) => setSingleCustodyId(event.target.value)} required><option value="">Select cash ledger</option>{accounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></label>}
             {singleKind === "CASH_RECEIPT" && <label>Received by<input value={singleReceivedBy} onChange={(event) => setSingleReceivedBy(event.target.value)} required /></label>}
             {(singleKind === "BANK_PAYMENT" || singleKind === "VENDOR_BILL") && <label>{singleKind === "BANK_PAYMENT" ? "UTR / reference" : "Bill reference"}<input aria-label={singleKind === "BANK_PAYMENT" ? "UTR / reference" : "Bill reference"} value={singleReference} onChange={(event) => setSingleReference(event.target.value)} required={singleKind === "BANK_PAYMENT"} /></label>}
@@ -677,7 +680,7 @@ function OpeningBalanceModal({
           <form className="opening-modal-form transaction-modal-form" onSubmit={submitSwap}>
             <p className="opening-intro">Link the bank payment and cash received as one barter exchange. Cash may be split now or left unallocated for later.</p>
             <label>Vendor<select value={vendorId} onChange={(event) => setVendorId(event.target.value)} required><option value="">Select vendor</option>{vendors.map((vendor) => <option value={vendor.id} key={vendor.id}>{vendor.name}</option>)}</select></label>
-            <label>Company bank account<select value={swapBankAccountId} onChange={(event) => setSwapBankAccountId(event.target.value)} required><option value="">{loadingAccounts ? "Loading bank accounts…" : "Select bank account"}</option>{bankAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {account.bankName} •••• {account.accountNoLast4}</option>)}</select></label>
+            <label>Company bank account (optional)<select value={swapBankAccountId} onChange={(event) => setSwapBankAccountId(event.target.value)}><option value="">{loadingAccounts ? "Loading bank accounts…" : "No bank account selected"}</option>{bankAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {account.bankName} •••• {account.accountNoLast4}</option>)}</select>{bankAccountsWarning && <small className="exchange-option-help">{bankAccountsWarning}</small>}</label>
             <label>Date paid to vendor<input type="date" value={swapDate} onChange={(event) => setSwapDate(event.target.value)} required /></label>
             <label>Paid to vendor (₹)<input inputMode="decimal" value={swapAmount} onChange={(event) => setSwapAmount(event.target.value)} placeholder="e.g. 5000.00" required /></label>
             <label>UTR / bank reference<input value={swapUtr} onChange={(event) => setSwapUtr(event.target.value)} required /></label>
@@ -771,6 +774,7 @@ function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
   const [tab, setTab] = useState("Ledger");
   const [openingDialog, setOpeningDialog] = useState<"set" | "clear" | null>(null);
   const [recordDialog, setRecordDialog] = useState<"payment" | "cash" | "entry" | null>(null);
+  const [bankDetailsOpen, setBankDetailsOpen] = useState(false);
   const [refresh, setRefresh] = useState(0);
   useEffect(() => { setLedger(undefined); setError(""); api(`/api/vendors/${id}/ledger`).then(setLedger).catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load ledger")); }, [id, refresh]);
   if (error) return <main className="workspace-main"><section className="panel error-state" role="alert"><h2>Could not load vendor ledger</h2><p>{error}</p><button className="secondary-button" onClick={() => location.reload()}>Retry</button></section></main>;
@@ -816,7 +820,7 @@ function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
           </section>
         </div>
         <aside className="vendor-detail-rail">
-          <section className="panel rail-card"><PanelTitle eyebrow="Bank details" title="Settlement account" /><dl><dt>Account number</dt><dd>{ledger.vendor.accountNoLast4 ? `•••• ${ledger.vendor.accountNoLast4}` : "Not provided"}</dd><dt>Bank</dt><dd>{ledger.vendor.bankName ?? "Not provided"}</dd><dt>IFSC</dt><dd>{ledger.vendor.ifsc ?? "Not provided"}</dd><dt>Contact</dt><dd>{ledger.vendor.phone ?? "Not provided"}</dd></dl></section>
+          <section className="panel rail-card"><PanelTitle eyebrow="Bank details" title="Settlement account" /><dl><dt>Account holder</dt><dd>{ledger.vendor.bankHolder ?? "Not provided"}</dd><dt>Account number</dt><dd>{ledger.vendor.accountNoLast4 ? `•••• ${ledger.vendor.accountNoLast4}` : "Not provided"}</dd><dt>Bank</dt><dd>{ledger.vendor.bankName ?? "Not provided"}</dd><dt>IFSC</dt><dd>{ledger.vendor.ifsc ?? "Not provided"}</dd><dt>Contact</dt><dd>{ledger.vendor.phone ?? "Not provided"}</dd></dl>{userRole !== "CEO" && <button className="secondary-button full-width" type="button" onClick={() => setBankDetailsOpen(true)}>{ledger.vendor.accountNoLast4 ? "Edit bank details" : "Add bank details"}</button>}</section>
           <section className="panel rail-card"><PanelTitle eyebrow="Ageing" title="Pending items" /><div className="ageing-row"><span>0–7 days</span><strong>—</strong></div><div className="ageing-row"><span>8–30 days</span><strong>—</strong></div><div className="ageing-row"><span>31+ days</span><strong>—</strong></div><p className="rail-footnote">Pending age is calculated from the earliest open entry.</p></section>
           <section className="panel rail-card"><PanelTitle eyebrow="Statement" title="Vendor activity" /><p className="rail-footnote">{ledger.lines.length} recorded ledger entries</p><button className="secondary-button full-width" onClick={() => window.print()}><FileText size={15} /> Print statement</button></section>
         </aside>
@@ -836,7 +840,72 @@ function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
         onClose={() => setRecordDialog(null)}
         onSaved={async () => { setRecordDialog(null); setRefresh((value) => value + 1); }}
       />}
+      {bankDetailsOpen && <VendorBankDetailsModal
+        vendorId={id}
+        bankHolder={ledger.vendor.bankHolder ?? ""}
+        bankName={ledger.vendor.bankName ?? ""}
+        ifsc={ledger.vendor.ifsc ?? ""}
+        accountNoLast4={ledger.vendor.accountNoLast4}
+        onClose={() => setBankDetailsOpen(false)}
+        onSaved={async () => { setBankDetailsOpen(false); setRefresh((value) => value + 1); }}
+      />}
     </main>
+  );
+}
+
+function VendorBankDetailsModal({
+  vendorId,
+  bankHolder,
+  bankName,
+  ifsc,
+  accountNoLast4,
+  onClose,
+  onSaved,
+}: {
+  vendorId: string;
+  bankHolder: string;
+  bankName: string;
+  ifsc: string;
+  accountNoLast4: string | null;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const [form, setForm] = useState({ bankHolder, bankName, accountNo: "", ifsc });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setSaving(true);
+    setError("");
+    try {
+      await api(`/api/vendors/${vendorId}/bank-details`, {
+        method: "POST",
+        body: JSON.stringify(form),
+      });
+      await onSaved();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to save vendor bank details");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="presentation">
+      <section className="modal-panel vendor-bank-modal" role="dialog" aria-modal="true" aria-labelledby="vendor-bank-title">
+        <div className="panel-heading"><div><p className="eyebrow">Vendor settlement</p><h2 id="vendor-bank-title">{accountNoLast4 ? "Edit bank details" : "Add bank details"}</h2></div><button className="icon-button" type="button" aria-label="Close" onClick={onClose}><X size={18} /></button></div>
+        <form className="opening-modal-form transaction-modal-form" onSubmit={submit}>
+          <label>Account holder<input value={form.bankHolder} onChange={(event) => setForm({ ...form, bankHolder: event.target.value })} /></label>
+          <label>Bank name<input value={form.bankName} onChange={(event) => setForm({ ...form, bankName: event.target.value })} required /></label>
+          <label>Account number<input inputMode="numeric" autoComplete="off" value={form.accountNo} onChange={(event) => setForm({ ...form, accountNo: event.target.value })} placeholder={accountNoLast4 ? `Leave blank to keep •••• ${accountNoLast4}` : "Enter 9–18 digits"} required={!accountNoLast4} /></label>
+          <label>IFSC<input autoCapitalize="characters" value={form.ifsc} onChange={(event) => setForm({ ...form, ifsc: event.target.value.toUpperCase() })} required /></label>
+          <p className="opening-intro">{accountNoLast4 ? "Account number is masked. Leave it blank to keep the current number, or enter a new account number to replace it." : "Bank details are stored securely and the full account number is never shown after saving."}</p>
+          {error && <p className="opening-error" role="alert">{error}</p>}
+          <div className="modal-actions"><button className="secondary-button" type="button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Save bank details"}</button></div>
+        </form>
+      </section>
+    </div>
   );
 }
 
@@ -865,6 +934,7 @@ function ExchangeForm() {
   const [error, setError] = useState("");
   const [optionsLoading, setOptionsLoading] = useState(true);
   const [optionsError, setOptionsError] = useState("");
+  const [bankAccountsWarning, setBankAccountsWarning] = useState("");
   useEffect(() => {
     let cancelled = false;
     void Promise.allSettled([
@@ -877,7 +947,7 @@ function ExchangeForm() {
       if (vendorResult.status === "fulfilled") setVendors(vendorResult.value.items);
       else failures.push("Could not load vendors.");
       if (bankAccountResult.status === "fulfilled") setBankAccounts(bankAccountResult.value.items);
-      else failures.push("Could not load company bank accounts.");
+      else setBankAccountsWarning("Company bank accounts could not be loaded. You can still record the transfer without linking one.");
       if (custodyResult.status === "fulfilled") setCustodies(custodyResult.value.items);
       else failures.push("Could not load custody accounts.");
       setOptionsError(failures.join(" "));
@@ -896,8 +966,8 @@ function ExchangeForm() {
     event.preventDefault();
     setError("");
     setMessage("");
-    if (!vendorId || !bankAccountId || !amount || !utr) {
-      setError("Vendor, bank account, amount and UTR are required.");
+    if (!vendorId || !amount || !utr) {
+      setError("Vendor, transfer amount and UTR are required.");
       return;
     }
     if (receiptPaise > 0 && !splitMatches) {
@@ -922,7 +992,7 @@ function ExchangeForm() {
           date,
           amountPaise: Number(amount) * 100,
           utr,
-          bankAccountId,
+          ...(bankAccountId ? { bankAccountId } : {}),
           purpose,
           idempotencyKey: crypto.randomUUID(),
           ...(receiptPaise > 0 ? {
@@ -953,7 +1023,7 @@ function ExchangeForm() {
         <form onSubmit={submit}>
           <div className="form-grid">
             <div className="exchange-option-field"><label htmlFor="exchange-vendor">Vendor</label><select id="exchange-vendor" value={vendorId} onChange={(event) => setVendorId(event.target.value)} required><option value="">{optionsLoading ? "Loading vendors…" : vendors.length ? "Select vendor" : "No vendors configured"}</option>{vendors.map((vendor) => <option value={vendor.id} key={vendor.id}>{vendor.name}</option>)}</select>{!optionsLoading && !optionsError && !vendors.length && <small className="exchange-option-help" role="status">Add a vendor or import the approved vendor workbook from <a href="#vendors">Vendor Master</a>.</small>}</div>
-            <div className="exchange-option-field"><label htmlFor="exchange-bank-account">Company bank account</label><select id="exchange-bank-account" value={bankAccountId} onChange={(event) => setBankAccountId(event.target.value)} required><option value="">{optionsLoading ? "Loading bank accounts…" : bankAccounts.length ? "Select bank account" : "No company accounts configured"}</option>{bankAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {account.bankName} •••• {account.accountNoLast4}</option>)}</select>{!optionsLoading && !optionsError && !bankAccounts.length && <small className="exchange-option-help" role="status">An Owner must configure a company bank account before exchanges can be recorded.</small>}</div>
+            <div className="exchange-option-field"><label htmlFor="exchange-bank-account">Company bank account (optional)</label><select id="exchange-bank-account" value={bankAccountId} onChange={(event) => setBankAccountId(event.target.value)}><option value="">{optionsLoading ? "Loading bank accounts…" : bankAccounts.length ? "No bank account selected" : "No company accounts configured"}</option>{bankAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {account.bankName} •••• {account.accountNoLast4}</option>)}</select>{bankAccountsWarning ? <small className="exchange-option-help" role="status">{bankAccountsWarning}</small> : !optionsLoading && !optionsError && !bankAccounts.length && <small className="exchange-option-help" role="status">Optional. Transfers can be recorded without linking a company bank account.</small>}</div>
             <label>Date<input type="date" value={date} onChange={(event) => setDate(event.target.value)} required /></label>
             <label>Transfer amount (₹)<input type="number" min="1" step="1" value={amount} onChange={(event) => setAmount(event.target.value)} required /></label>
             <label>UTR / reference<input value={utr} onChange={(event) => setUtr(event.target.value)} required /></label>
