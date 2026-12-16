@@ -3607,6 +3607,7 @@ app.get("/cash-ledger/accounts/:id/entries", requireRole("OWNER", "CEO", "ACCOUN
           AND exchange."vendorId"=receipt."vendorId"
           AND cardinality(exchange."receiptIds")=1 AND cardinality(exchange."transferIds")=1
         JOIN "BankTransfer" transfer ON transfer."id"=exchange."transferIds"[1]
+          AND transfer."vendorId"=receipt."vendorId"
         WHERE lot."sourceType"='RECEIPT' AND receipt."id"=lot."sourceId"
         ORDER BY exchange."createdAt",exchange."id" LIMIT 1
       ) bank ON true

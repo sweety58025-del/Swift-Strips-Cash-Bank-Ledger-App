@@ -89,18 +89,20 @@ async function cleanupFixture({
   vendorId,
   custodyId,
   custodyIds: additionalCustodyIds = [],
+  cashLotSourceIds = [],
   reversalId,
 }: {
   vendorId?: string;
   custodyId?: string;
   custodyIds?: string[];
+  cashLotSourceIds?: string[];
   reversalId?: string;
 }) {
   if (reversalId) await pool.query(`DELETE FROM "Reversal" WHERE "id"=$1`, [reversalId]);
   const custodyIds = [...new Set([...(custodyId ? [custodyId] : []), ...additionalCustodyIds])];
   if (custodyIds.length) {
     const ledgerIds = custodyIds.map((id) => `shadow-${id}`);
-    const lotSourcePatterns = custodyIds.map((id) => `%${id}%`);
+    const lotSourcePatterns = [...custodyIds, ...cashLotSourceIds].map((id) => `%${id}%`);
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -110,7 +112,9 @@ async function cleanupFixture({
       await client.query(`DELETE FROM "CashMovementEvent" WHERE "movementId" IN (SELECT "id" FROM "CashMovement" WHERE "fromAccountId"=ANY($1::text[]) OR "toAccountId"=ANY($1::text[]))`, [ledgerIds]);
       await client.query(`DELETE FROM "MovementLot" WHERE "accountId"=ANY($1::text[])`, [ledgerIds]);
       await client.query(`DELETE FROM "CashMovement" WHERE "fromAccountId"=ANY($1::text[]) OR "toAccountId"=ANY($1::text[])`, [ledgerIds]);
-      await client.query(`DELETE FROM "CashLot" WHERE "sourceId" LIKE ANY($1::text[])`, [lotSourcePatterns]);
+      if (lotSourcePatterns.length) {
+        await client.query(`DELETE FROM "CashLot" WHERE "sourceId" LIKE ANY($1::text[])`, [lotSourcePatterns]);
+      }
       for (const table of ["CashLot", "CashMovement", "MovementLot", "CashMovementEvent"]) {
         await client.query(`ALTER TABLE "${table}" ENABLE TRIGGER USER`);
       }
@@ -141,6 +145,93 @@ beforeAll(async () => {
 });
 
 describe("concurrent money writes on PostgreSQL", () => {
+  it("shows a bank UTR only for a single-vendor Exchange link", async () => {
+    const vendorId = `trace-vendor-${randomUUID()}`;
+    const otherVendorId = `trace-other-vendor-${randomUUID()}`;
+    const custodyId = `trace-custody-${randomUUID()}`;
+    const receiptIds = [`trace-receipt-valid-${randomUUID()}`, `trace-receipt-unproven-${randomUUID()}`];
+    const transferIds = [`trace-transfer-valid-${randomUUID()}`, `trace-transfer-wrong-vendor-${randomUUID()}`];
+    const exchangeIds = [`trace-exchange-valid-${randomUUID()}`, `trace-exchange-wrong-vendor-${randomUUID()}`];
+    const movementIds = [`trace-movement-valid-${randomUUID()}`, `trace-movement-unproven-${randomUUID()}`];
+    const vendorName = `Concurrency test ${vendorId}`;
+    const date = kolkataDate();
+    const client = await pool.connect();
+
+    try {
+      await createVendor(vendorId);
+      await createVendor(otherVendorId);
+      await createCustodyAccount(custodyId);
+      await client.query("BEGIN");
+      for (let index = 0; index < receiptIds.length; index += 1) {
+        await client.query(`
+          INSERT INTO "CashReceipt" (
+            "id","vendorId","userId","date","amountPaise","receivedBy","purpose","state",
+            "idempotencyKey","createdAt","updatedAt"
+          ) VALUES ($1,$2,$3,$4::date,1000,'Test custodian','Trace source test','FULLY_DISTRIBUTED',$5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+        `, [receiptIds[index], vendorId, ownerId, date, randomUUID()]);
+        await client.query(`
+          INSERT INTO "CashLot" (
+            "id","sourceType","sourceId","sourceDate","originalAmountPaise","attributionState",
+            "vendorId","createdById","createdAt"
+          ) VALUES ($1,'RECEIPT',$2,$3::date,1000,'ATTRIBUTED',$4,$5,CURRENT_TIMESTAMP)
+        `, [`trace-lot-${receiptIds[index]}`, receiptIds[index], date, vendorId, ownerId]);
+        await client.query(`
+          INSERT INTO "CashMovement" (
+            "id","type","effectiveDate","toAccountId","vendorId","sourceType","sourceId",
+            "amountPaise","userId","idempotencyKey","createdAt"
+          ) VALUES ($1,'RECEIPT',$2::date,$3,$4,'CASH_RECEIPT',$5,1000,$6,$7,CURRENT_TIMESTAMP)
+        `, [movementIds[index], date, `shadow-${custodyId}`, vendorId, receiptIds[index], ownerId, `trace:${receiptIds[index]}`]);
+        await client.query(`
+          INSERT INTO "MovementLot" ("movementId","lotId","accountId","side","amountPaise")
+          VALUES ($1,$2,$3,'IN',1000)
+        `, [movementIds[index], `trace-lot-${receiptIds[index]}`, `shadow-${custodyId}`]);
+      }
+      for (let index = 0; index < transferIds.length; index += 1) {
+        await client.query(`
+          INSERT INTO "BankTransfer" (
+            "id","vendorId","userId","date","amountPaise","utr","purpose","state",
+            "idempotencyKey","createdAt","updatedAt"
+          ) VALUES ($1,$2,$3,$4::date,1000,$5,'Trace source test','POSTED',$6,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+        `, [
+          transferIds[index], index === 0 ? vendorId : otherVendorId, ownerId, date,
+          index === 0 ? "UTR-VALID-TRACE" : "UTR-WRONG-VENDOR",
+          randomUUID(),
+        ]);
+      }
+      await client.query(`
+        INSERT INTO "Exchange" ("id","vendorId","status","purpose","transferIds","receiptIds","createdAt","updatedAt")
+        VALUES
+          ($1,$2,'OPEN','Valid trace',ARRAY[$3]::text[],ARRAY[$4]::text[],CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+          ($5,$2,'OPEN','Wrong vendor trace',ARRAY[$6]::text[],ARRAY[$7]::text[],CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+      `, [
+        exchangeIds[0], vendorId, transferIds[0], receiptIds[0],
+        exchangeIds[1], transferIds[1], receiptIds[1],
+      ]);
+      await client.query("COMMIT");
+
+      const ledger = await request(app)
+        .get(`/cash-ledger/accounts/${custodyId}/entries`)
+        .set("x-test-role", "OWNER");
+      expect(ledger.status, JSON.stringify(ledger.body)).toBe(200);
+      const sourceTraces = ledger.body.items.map((entry: { sourceLots: Array<{ sourceLabel: string; utr: string }> }) => {
+        const { sourceLabel, utr } = entry.sourceLots[0];
+        return { sourceLabel, utr };
+      });
+      expect(sourceTraces).toContainEqual({ sourceLabel: vendorName, utr: "UTR-VALID-TRACE" });
+      expect(sourceTraces).toContainEqual({ sourceLabel: vendorName, utr: "UTR not linked" });
+    } catch (error) {
+      if (client) await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+      await pool.query(`DELETE FROM "Exchange" WHERE "id"=ANY($1::text[])`, [exchangeIds]);
+      await pool.query(`DELETE FROM "CashReceipt" WHERE "id"=ANY($1::text[])`, [receiptIds]);
+      await pool.query(`DELETE FROM "BankTransfer" WHERE "id"=ANY($1::text[])`, [transferIds]);
+      await cleanupFixture({ vendorId, custodyId, cashLotSourceIds: receiptIds });
+      await pool.query(`DELETE FROM "Vendor" WHERE "id"=$1`, [otherVendorId]);
+    }
+  });
+
   it("allows only one payout when two requests race for the same cash", async () => {
     const custodyId = `concurrency-custody-${randomUUID()}`;
     const firstKey = randomUUID();
