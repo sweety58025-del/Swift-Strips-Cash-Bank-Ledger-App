@@ -46,6 +46,7 @@ enum CashReceiptStatus {
 enum DistributionStatus {
   PENDING_ACKNOWLEDGEMENT
   ACKNOWLEDGED
+  REJECTED
 }
 
 enum ApprovalState {
@@ -86,6 +87,7 @@ enum OpeningBalanceState {
 enum VendorLedgerEntryKind {
   CASH_PAYMENT
   VENDOR_BILL
+  CASH_RETURN
 }
 
 enum VendorLedgerEntryState {

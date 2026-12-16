@@ -1,0 +1,1 @@
+ALTER TYPE "VendorLedgerEntryKind" ADD VALUE 'CASH_RETURN';

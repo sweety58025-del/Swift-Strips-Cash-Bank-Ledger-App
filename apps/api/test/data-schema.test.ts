@@ -7,6 +7,46 @@ const previousEncryptionKey = process.env.VENDOR_ACCOUNT_ENCRYPTION_KEY;
 const previousHashSalt = process.env.VENDOR_ACCOUNT_HASH_SALT;
 const clientQuery = vi.fn();
 
+function shadowLedgerMock(
+  sql: string,
+  params: unknown[] = [],
+  options: { custodyBalance?: string; poolBalance?: string; availableCash?: string } = {},
+) {
+  const custodyBalance = options.custodyBalance ?? "0";
+  const poolBalance = options.poolBalance ?? "0";
+  if (sql.includes('SELECT "id" FROM "CashLedgerAccount" WHERE "legacyCustodyId"=$1')) {
+    return { rows: [{ id: `shadow-${params[0]}` }], rowCount: 1 };
+  }
+  if (sql.includes('SELECT "id","legacyCustodyId" FROM "CashLedgerAccount"') && sql.includes('"kind"=\'POOL\'')) {
+    return { rows: [{ id: "shadow-pool", legacyCustodyId: "cash-pool" }], rowCount: 1 };
+  }
+  if (sql.includes('SELECT "id" FROM "CashLedgerAccount"') && sql.includes('"kind"=\'POOL\'')) {
+    return { rows: [{ id: "shadow-pool" }], rowCount: 1 };
+  }
+  if (sql.includes('SELECT "id" FROM "CashLot"') && sql.includes('"sourceType"=\'RECEIPT\'')) {
+    return { rows: [{ id: `lot-${params[0]}` }], rowCount: 1 };
+  }
+  if (sql.includes('FROM "CashLot" lot') && sql.includes('JOIN "MovementLot" allocation')) {
+    return {
+      rows: [{ id: "lot-opening", sourceDate: "2026-12-01", balance: options.availableCash ?? "50000" }],
+      rowCount: 1,
+    };
+  }
+  if (sql.includes('FROM "CashReceipt" receipt') && sql.includes('AS balance')) {
+    return { rows: [{ balance: poolBalance }], rowCount: 1 };
+  }
+  if (sql.includes('FROM "CustodyEntry" WHERE "custodyId"=$1')) {
+    return { rows: [{ balance: custodyBalance }], rowCount: 1 };
+  }
+  if (sql.includes('FROM "MovementLot" WHERE "accountId"=$1')) {
+    return { rows: [{ balance: custodyBalance }], rowCount: 1 };
+  }
+  if (sql.includes('FROM "MovementLot" allocation WHERE allocation."accountId"=$1')) {
+    return { rows: [{ balance: poolBalance }], rowCount: 1 };
+  }
+  return null;
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
   clientQuery.mockReset();
@@ -16,8 +56,10 @@ afterEach(() => {
   else process.env.VENDOR_ACCOUNT_HASH_SALT = previousHashSalt;
 });
 
-function mockDatabase() {
-  clientQuery.mockImplementation(async (sql: string) => {
+function mockDatabase(options: { custodyBalance?: string; poolBalance?: string; availableCash?: string } = {}) {
+  clientQuery.mockImplementation(async (sql: string, params: unknown[] = []) => {
+    const shadowResult = shadowLedgerMock(sql, params, options);
+    if (shadowResult) return shadowResult;
     if (sql.includes('SELECT v."status",account."id"')) {
       return { rows: [{ status: "ACTIVE", vendorBankAccountId: "vendor-bank-1" }], rowCount: 1 };
     }
@@ -164,7 +206,13 @@ describe("writes against the migrated vendor schema", () => {
   });
 
   it("records a cash vendor payment in both ledgers transactionally", async () => {
-    clientQuery.mockImplementation(async (sql: string) => {
+    clientQuery.mockImplementation(async (sql: string, params: unknown[] = []) => {
+      const shadowResult = shadowLedgerMock(sql, params, {
+        custodyBalance: "25000",
+        poolBalance: "0",
+        availableCash: "50000",
+      });
+      if (shadowResult) return shadowResult;
       if (sql.includes('SELECT "status","displayName" FROM "Vendor"')) {
         return { rows: [{ status: "ACTIVE" }], rowCount: 1 };
       }
@@ -195,11 +243,20 @@ describe("writes against the migrated vendor schema", () => {
     expect(ledgerInsert?.[1]).toContain("CASH_PAYMENT");
     expect(custodyInsert?.[0]).toContain("'vendor-cash-payment'");
     expect(custodyInsert?.[1]).toContain("office");
+    const shadowPayment = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "CashMovement"'));
+    expect(shadowPayment?.[1]).toContain("PAYMENT");
+    const paymentAllocation = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "MovementLot"'));
+    expect(paymentAllocation?.[0]).toContain("'OUT'");
+    expect(paymentAllocation?.[1][3]).toBe("25000");
+    expect(clientQuery.mock.calls.some(([sql]) => String(sql).includes('FROM "CustodyEntry" WHERE "custodyId"=$1'))).toBe(true);
+    expect(clientQuery.mock.calls.some(([sql]) => String(sql).includes('FROM "MovementLot" WHERE "accountId"=$1'))).toBe(true);
     expect(clientQuery.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true);
   });
 
   it("allocates split cash across the oldest unallocated receipts", async () => {
-    clientQuery.mockImplementation(async (sql: string) => {
+    clientQuery.mockImplementation(async (sql: string, params: unknown[] = []) => {
+      const shadowResult = shadowLedgerMock(sql, params, { poolBalance: "300" });
+      if (shadowResult) return shadowResult;
       if (sql.includes('SELECT "id" FROM "CustodyAccount"')) {
         return { rows: [{ id: "office" }, { id: "home" }], rowCount: 2 };
       }
@@ -231,6 +288,15 @@ describe("writes against the migrated vendor schema", () => {
     const distributions = clientQuery.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO "CashDistribution"'));
     expect(distributions.map(([, values]) => values[3])).toEqual(["700", "300", "200"]);
     expect(distributions.map(([, values]) => values[1])).toEqual(["receipt-1", "receipt-1", "receipt-2"]);
+    const sourceLotAllocations = clientQuery.mock.calls
+      .filter(([sql]) => String(sql).includes('INSERT INTO "MovementLot"'));
+    expect(sourceLotAllocations).toHaveLength(3);
+    expect(sourceLotAllocations.map(([sql]) => String(sql))).toEqual([
+      expect.stringContaining("'OUT'"),
+      expect.stringContaining("'OUT'"),
+      expect.stringContaining("'OUT'"),
+    ]);
+    expect(sourceLotAllocations.map(([, values]) => values[3])).toEqual(["700", "300", "200"]);
     expect(clientQuery.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true);
   });
 
@@ -433,7 +499,12 @@ describe("writes against the migrated vendor schema", () => {
 
   it("acknowledges a custody distribution once and prevents duplicate ledger credits", async () => {
     let acknowledged = false;
-    clientQuery.mockImplementation(async (sql: string) => {
+    clientQuery.mockImplementation(async (sql: string, params: unknown[] = []) => {
+      const shadowResult = shadowLedgerMock(sql, params, {
+        custodyBalance: "25000",
+        poolBalance: "-25000",
+      });
+      if (shadowResult) return shadowResult;
       if (sql.includes('SELECT "id","date","custodyId","acknowledged"')) {
         return { rows: [{ id: "distribution-1", date: new Date("2026-12-10T00:00:00.000Z"), custodyId: "office", acknowledged }], rowCount: 1 };
       }
@@ -444,6 +515,12 @@ describe("writes against the migrated vendor schema", () => {
       }
       if (sql.includes('SELECT "id" FROM "CashDistribution"')) {
         return { rows: acknowledged ? [{ id: "distribution-1" }] : [], rowCount: acknowledged ? 1 : 0 };
+      }
+      if (sql.includes('FROM "CashMovement"') && sql.includes('"sourceType"=\'CASH_DISTRIBUTION\'')) {
+        return { rows: [{ id: "movement-distribution-1", toAccountId: "shadow-office", amountPaise: "25000" }], rowCount: 1 };
+      }
+      if (sql.includes('FROM "MovementLot"') && sql.includes('"side"=\'OUT\'')) {
+        return { rows: [{ lotId: "lot-receipt-1", amountPaise: "25000" }], rowCount: 1 };
       }
       return { rows: [], rowCount: 0 };
     });
@@ -461,12 +538,14 @@ describe("writes against the migrated vendor schema", () => {
     expect(first.status).toBe(200);
     expect(duplicate.status).toBe(409);
     expect(clientQuery.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO "CustodyEntry"'))).toHaveLength(1);
+    expect(clientQuery.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "MovementLot"') && String(sql).includes("'IN'"))).toBe(true);
+    expect(clientQuery.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "CashMovementEvent"'))).toBe(true);
     expect(clientQuery.mock.calls.filter(([sql]) => sql === "COMMIT")).toHaveLength(1);
     expect(clientQuery.mock.calls.filter(([sql]) => sql === "ROLLBACK")).toHaveLength(1);
   });
 
   it("creates transfer and receipt legs atomically as one exchange", async () => {
-    mockDatabase();
+    mockDatabase({ custodyBalance: "5000", poolBalance: "0" });
 
     const response = await request(app).post("/exchanges").set("x-test-role", "OWNER").send({
       vendorId: "vendor-1",
@@ -491,6 +570,10 @@ describe("writes against the migrated vendor schema", () => {
     expect(exchangeInsert?.[0]).toContain('"receiptIds"');
     expect(exchangeInsert?.[1][3]).toEqual([response.body.transferId]);
     expect(exchangeInsert?.[1][4]).toEqual([response.body.receiptId]);
+    const movementLots = clientQuery.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO "MovementLot"'));
+    expect(movementLots).toHaveLength(3);
+    expect(movementLots.some(([sql]) => String(sql).includes("'OUT'"))).toBe(true);
+    expect(movementLots.some(([sql]) => String(sql).includes("'IN'"))).toBe(true);
     expect(clientQuery.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true);
   });
 
@@ -515,7 +598,7 @@ describe("writes against the migrated vendor schema", () => {
   });
 
   it("allows a partly distributed exchange receipt on a separate date", async () => {
-    mockDatabase();
+    mockDatabase({ custodyBalance: "4000", poolBalance: "1000" });
     const response = await request(app).post("/exchanges").set("x-test-role", "OWNER").send({
       vendorId: "vendor-1",
       date: "2026-12-10",
@@ -539,6 +622,9 @@ describe("writes against the migrated vendor schema", () => {
     expect(receiptInsert?.[1][7]).toBe("PARTLY_DISTRIBUTED");
     const distributionInsert = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "CashDistribution"'));
     expect(distributionInsert?.[1][4]).toBe("2026-12-11");
+    const movementLots = clientQuery.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO "MovementLot"'));
+    expect(movementLots).toHaveLength(3);
+    expect(movementLots.map(([, values]) => values[3])).toEqual(["5000", "4000", "4000"]);
     expect(clientQuery.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true);
   });
 

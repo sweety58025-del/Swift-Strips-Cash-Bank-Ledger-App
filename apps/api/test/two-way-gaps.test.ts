@@ -25,8 +25,32 @@ describe("two-way ledger gap reproductions", () => {
       if (sql.includes('SELECT "id","name" FROM "CustodyAccount"')) {
         return { rows: [{ id: "home", name: "Home" }, { id: "office", name: "Office" }], rowCount: 2 };
       }
+      if (sql.includes('SELECT "id" FROM "CashLedgerAccount" WHERE "legacyCustodyId"')) {
+        return { rows: [{ id: "shadow-home" }], rowCount: 1 };
+      }
+      if (sql.includes('FROM "CashLedgerAccount"') && sql.includes('"kind"=\'POOL\'')) {
+        return { rows: [{ id: "shadow-pool" }], rowCount: 1 };
+      }
+      if (sql.includes('FROM "CashLot" lot')) {
+        return { rows: [{ id: "lot-receipt", sourceDate: "2026-12-01", balance: "100000" }], rowCount: 1 };
+      }
       if (sql.includes('SUM(event."deltaPaise")')) {
         return { rows: [{ effectiveDate: "2026-12-01", deltaPaise: "100000" }], rowCount: 1 };
+      }
+      if (sql.includes('FROM "CashMovement" movement') && sql.includes('GROUP BY movement."effectiveDate"')) {
+        return { rows: [{ effectiveDate: "2026-12-01", deltaPaise: "100000" }], rowCount: 1 };
+      }
+      if (sql.includes('FROM "CashReceipt" receipt')) {
+        return { rows: [{ balance: "0" }], rowCount: 1 };
+      }
+      if (sql.includes('FROM "CustodyEntry" WHERE "custodyId"=$1')) {
+        return { rows: [{ balance: "100000" }], rowCount: 1 };
+      }
+      if (sql.includes('FROM "MovementLot" WHERE "accountId"=$1')) {
+        return { rows: [{ balance: "100000" }], rowCount: 1 };
+      }
+      if (sql.includes('FROM "MovementLot" allocation WHERE allocation."accountId"=$1')) {
+        return { rows: [{ balance: "0" }], rowCount: 1 };
       }
       return { rows: [], rowCount: 0 };
     });
@@ -39,7 +63,7 @@ describe("two-way ledger gap reproductions", () => {
       idempotencyKey: "00000000-0000-4000-8000-000000000101",
     });
 
-    expect(response.status).toBe(201);
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
     expect(clientQuery.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "MovementLot"'))).toBe(true);
   });
 
@@ -59,11 +83,54 @@ describe("two-way ledger gap reproductions", () => {
   });
 
   it("G5: records a return against the original cash payment", async () => {
+    mockClient(async (sql) => {
+      if (sql.includes('SELECT "id" FROM "VendorLedgerEntry" WHERE "idempotencyKey"')) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql.includes('FROM "CashMovement" movement') && sql.includes('JOIN "VendorLedgerEntry" entry')) {
+        return {
+          rows: [{
+            movementId: "payment-1",
+            effectiveDate: "2026-12-01",
+            fromAccountId: "shadow-home",
+            amountPaise: "40000",
+            vendorId: "vendor-1",
+            vendorEntryId: "vendor-entry-1",
+            custodyId: "home",
+            displayName: "Vendor One",
+          }],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes('SELECT COALESCE(SUM(CASE WHEN "isReversal"')) {
+        return { rows: [{ amount: "0" }], rowCount: 1 };
+      }
+      if (sql.includes('AS amount') && sql.includes('FROM "CashMovement"')) {
+        return { rows: [{ amount: "0" }], rowCount: 1 };
+      }
+      if (sql.includes('FROM "MovementLot" originalLot')) {
+        return { rows: [{ lotId: "lot-1", amountPaise: "40000" }], rowCount: 1 };
+      }
+      if (sql.includes('FROM "CashMovement" movement') && sql.includes('GROUP BY lot."lotId"')) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql.includes('SELECT "id" FROM "CashLedgerAccount" WHERE "legacyCustodyId"')) {
+        return { rows: [{ id: "shadow-home" }], rowCount: 1 };
+      }
+      if (sql.includes('SELECT "id","legacyCustodyId" FROM "CashLedgerAccount"')) {
+        return { rows: [{ id: "shadow-pool", legacyCustodyId: "cash-pool" }], rowCount: 1 };
+      }
+      if (sql.includes('FROM "CashReceipt" receipt')) return { rows: [{ balance: "0" }], rowCount: 1 };
+      if (sql.includes('FROM "CustodyEntry" WHERE "custodyId"=$1')) return { rows: [{ balance: "0" }], rowCount: 1 };
+      if (sql.includes('FROM "MovementLot" WHERE "accountId"=$1')) return { rows: [{ balance: "0" }], rowCount: 1 };
+      if (sql.includes('FROM "MovementLot" allocation WHERE allocation."accountId"=$1')) return { rows: [{ balance: "0" }], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
+    });
     const response = await request(app)
       .post("/cash-movements/payment-1/returns")
       .set("x-test-role", "ACCOUNTS")
       .send({ amountPaise: 10000, date: "2026-12-10", idempotencyKey: "00000000-0000-4000-8000-000000000105" });
-    expect(response.status).toBe(201);
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
   });
 
   it("G6: blocks approval of a receipt reversal while acknowledged distributions depend on it", async () => {
@@ -120,6 +187,43 @@ describe("two-way ledger gap reproductions", () => {
           rowCount: 1,
         };
       }
+      if (sql.includes('SELECT "id" FROM "CashMovement" WHERE "sourceType"=\'VENDOR_LEDGER_ENTRY\'')) {
+        return { rows: [{ id: "cash-payment-1" }], rowCount: 1 };
+      }
+      if (sql.includes('SELECT * FROM "CashMovement" WHERE "id"=$1 FOR UPDATE')) {
+        return {
+          rows: [{
+            id: "cash-payment-1",
+            type: "PAYMENT",
+            effectiveDate: "2026-12-10",
+            fromAccountId: "shadow-home",
+            toAccountId: null,
+            vendorId: "vendor-1",
+            amountPaise: "25000",
+            vendorDeltaPaise: "-25000",
+          }],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes('FROM "CashMovementEvent"') && sql.includes('ORDER BY "createdAt" DESC')) {
+        return { rows: [{ state: "ACKNOWLEDGED" }], rowCount: 1 };
+      }
+      if (sql.includes('FROM "MovementLot"') && sql.includes('WHERE "movementId"=$1 ORDER BY')) {
+        return { rows: [{ lotId: "lot-1", accountId: "shadow-home", side: "OUT", amountPaise: "25000" }], rowCount: 1 };
+      }
+      if (sql.includes('SELECT "id" FROM "CashLedgerAccount" WHERE "legacyCustodyId"')) {
+        return { rows: [{ id: "shadow-home" }], rowCount: 1 };
+      }
+      if (sql.includes('FROM "CashLedgerAccount"') && sql.includes('WHERE "id"=ANY')) {
+        return { rows: [{ legacyCustodyId: "home" }], rowCount: 1 };
+      }
+      if (sql.includes('SELECT "id","legacyCustodyId" FROM "CashLedgerAccount"')) {
+        return { rows: [{ id: "shadow-pool", legacyCustodyId: "cash-pool" }], rowCount: 1 };
+      }
+      if (sql.includes('FROM "CashReceipt" receipt')) return { rows: [{ balance: "0" }], rowCount: 1 };
+      if (sql.includes('FROM "CustodyEntry" WHERE "custodyId"=$1')) return { rows: [{ balance: "10000" }], rowCount: 1 };
+      if (sql.includes('FROM "MovementLot" WHERE "accountId"=$1')) return { rows: [{ balance: "10000" }], rowCount: 1 };
+      if (sql.includes('FROM "MovementLot" allocation WHERE allocation."accountId"=$1')) return { rows: [{ balance: "0" }], rowCount: 1 };
       return { rows: [], rowCount: 0 };
     });
 
@@ -128,7 +232,7 @@ describe("two-way ledger gap reproductions", () => {
       .set("x-test-role", "OWNER")
       .send({ reason: "Source payment verified against the receipt" });
 
-    expect(response.status).toBe(200);
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
     const vendorReversal = clientQuery.mock.calls.find(([sql]) =>
       String(sql).includes('INSERT INTO "VendorLedgerEntry"'),
     );
