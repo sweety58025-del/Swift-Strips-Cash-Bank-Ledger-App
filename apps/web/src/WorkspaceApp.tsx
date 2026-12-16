@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import {
-  ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Bell, CalendarDays,
+  ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Bell, Building2, CalendarDays,
   ChevronDown, CircleDollarSign, ClipboardCheck, Command, Copy, FileClock, FileText, Home,
   KeyRound, LayoutDashboard, LogOut, Menu, Moon, MoreHorizontal, Plus, Search, Settings,
   ShieldCheck, Sun, Users, Wallet, X,
@@ -716,8 +716,9 @@ function OpeningBalanceModal({
             {singleKind === "BANK_PAYMENT" && <label>Company bank account (optional)<select value={singleBankAccountId} onChange={(event) => setSingleBankAccountId(event.target.value)}><option value="">{loadingAccounts ? "Loading bank accounts…" : "No bank account selected"}</option>{bankAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {account.bankName} •••• {account.accountNoLast4}</option>)}</select>{bankAccountsWarning && <small className="exchange-option-help">{bankAccountsWarning}</small>}</label>}
             {singleKind === "CASH_PAYMENT" && <label>Cash paid from<select value={singleCustodyId} onChange={(event) => setSingleCustodyId(event.target.value)} required><option value="">Select cash ledger</option>{accounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></label>}
             {singleKind === "CASH_RECEIPT" && <>
-              <label>Received by<input value={singleReceivedBy} onChange={(event) => setSingleReceivedBy(event.target.value)} required /></label>
-              <label>Cash received at<select value={singleReceiptCustodyId} onChange={(event) => setSingleReceiptCustodyId(event.target.value)}><option value="">Unallocated — assign later</option>{cashAccounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></label>
+              <label>Received by (person)<input value={singleReceivedBy} onChange={(event) => setSingleReceivedBy(event.target.value)} required /></label>
+              <label>Received by (cash ledger)<select value={singleReceiptCustodyId} onChange={(event) => setSingleReceiptCustodyId(event.target.value)}><option value="">Unallocated — assign later</option>{cashAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · current balance {rupees(account.balancePaise)}</option>)}</select></label>
+              {singleReceiptCustodyId && <p className="opening-intro">The receipt will be credited immediately to {accounts.find((account) => account.id === singleReceiptCustodyId)?.name}.</p>}
             </>}
             {(singleKind === "BANK_PAYMENT" || singleKind === "VENDOR_BILL") && <label>{singleKind === "BANK_PAYMENT" ? "UTR / reference" : "Bill reference"}<input aria-label={singleKind === "BANK_PAYMENT" ? "UTR / reference" : "Bill reference"} value={singleReference} onChange={(event) => setSingleReference(event.target.value)} required={singleKind === "BANK_PAYMENT"} /></label>}
             {singleKind === "CASH_PAYMENT" && <label>Receipt / reference<input value={singleReference} onChange={(event) => setSingleReference(event.target.value)} /></label>}
@@ -727,7 +728,7 @@ function OpeningBalanceModal({
           </form>
         ) : tab === "swap" ? (
           <form className="opening-modal-form transaction-modal-form" onSubmit={submitSwap}>
-            <p className="opening-intro">Link the bank payment and cash received as one barter exchange. Cash may be split now or left unallocated for later.</p>
+            <p className="opening-intro">Link the bank payment and cash received as one barter exchange. Cash allocated to a custody ledger is credited immediately; leave it unallocated to assign it later.</p>
             <label>Vendor<select value={vendorId} onChange={(event) => setVendorId(event.target.value)} required><option value="">Select vendor</option>{vendors.map((vendor) => <option value={vendor.id} key={vendor.id}>{vendor.name}</option>)}</select></label>
             <label>Company bank account (optional)<select value={swapBankAccountId} onChange={(event) => setSwapBankAccountId(event.target.value)}><option value="">{loadingAccounts ? "Loading bank accounts…" : "No bank account selected"}</option>{bankAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {account.bankName} •••• {account.accountNoLast4}</option>)}</select>{bankAccountsWarning && <small className="exchange-option-help">{bankAccountsWarning}</small>}</label>
             <label>Date paid to vendor<input type="date" value={swapDate} onChange={(event) => setSwapDate(event.target.value)} required /></label>
@@ -967,7 +968,7 @@ function describeRunning(paise: string) {
 function ExchangeForm() {
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [bankAccounts, setBankAccounts] = useState<Array<{ id: string; name: string; bankName: string; accountNoLast4: string }>>([]);
-  const [custodies, setCustodies] = useState<{ id: string; name: string }[]>([]);
+  const [custodies, setCustodies] = useState<Array<{ id: string; name: string; balancePaise: string }>>([]);
   const [vendorId, setVendorId] = useState("");
   const [bankAccountId, setBankAccountId] = useState("");
   const [date, setDate] = useState(dateInputValue(new Date()));
@@ -975,7 +976,7 @@ function ExchangeForm() {
   const [utr, setUtr] = useState("");
   const [purpose, setPurpose] = useState("Site expenses");
   const [received, setReceived] = useState("");
-  const [receiptAllocations, setReceiptAllocations] = useState<Record<string, string>>({});
+  const [receiptCustodyId, setReceiptCustodyId] = useState("");
   const [receivedBy, setReceivedBy] = useState("Accounts");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -995,7 +996,9 @@ function ExchangeForm() {
       else failures.push("Could not load vendors.");
       if (bankAccountResult.status === "fulfilled") setBankAccounts(bankAccountResult.value.items);
       else setBankAccountsWarning("Company bank accounts could not be loaded. You can still record the transfer without linking one.");
-      if (custodyResult.status === "fulfilled") setCustodies(custodyResult.value.items.filter((custody: { name: string; active?: boolean }) => custody.active !== false && !/cash pool/i.test(custody.name)));
+      if (custodyResult.status === "fulfilled") setCustodies(custodyResult.value.items
+        .filter((custody: { name: string; active?: boolean }) => custody.active !== false && !/cash pool/i.test(custody.name))
+        .map((custody: { id: string; name: string; balancePaise?: string }) => ({ ...custody, balancePaise: String(custody.balancePaise ?? "0") })));
       else failures.push("Could not load custody accounts.");
       setOptionsError(failures.join(" "));
     }).finally(() => {
@@ -1007,11 +1010,8 @@ function ExchangeForm() {
   const receiptPaise = (() => {
     try { return received ? amountToPaise(received) : 0; } catch { return 0; }
   })();
-  const receiptAllocationPaise = (custodyId: string) => {
-    try { return receiptAllocations[custodyId] ? amountToPaise(receiptAllocations[custodyId]) : 0; } catch { return 0; }
-  };
-  const splitPaise = custodies.reduce((sum, custody) => sum + receiptAllocationPaise(custody.id), 0);
-  const splitMatches = receiptPaise > 0 && splitPaise === receiptPaise;
+  const splitPaise = receiptCustodyId && receiptPaise > 0 ? receiptPaise : 0;
+  const splitMatches = receiptPaise > 0 && Boolean(receiptCustodyId);
   const cashWarning = receiptPaise >= 2000000;
 
   async function submit(event: FormEvent) {
@@ -1026,13 +1026,14 @@ function ExchangeForm() {
       setError("Enter a valid cash received amount.");
       return;
     }
-    if (receiptPaise > 0 && !splitMatches) {
-      setError("Allocate the full cash receipt to one or more active cash ledgers.");
+    if (receiptPaise > 0 && (!splitMatches || !custodies.some((custody) => custody.id === receiptCustodyId))) {
+      setError("Select the Home or Office cash ledger that physically received the money.");
       return;
     }
-    const distributions = custodies
-      .map((custody) => ({ custodyId: custody.id, amountPaise: receiptAllocationPaise(custody.id), handedTo: receivedBy.trim() || "Accounts" }))
-      .filter((distribution) => distribution.amountPaise > 0);
+    const distributions = receiptPaise > 0
+      ? [{ custodyId: receiptCustodyId, amountPaise: receiptPaise, handedTo: receivedBy.trim() || "Accounts" }]
+      : [];
+    const selectedCustody = custodies.find((custody) => custody.id === receiptCustodyId);
     try {
       await api("/api/exchanges", {
         method: "POST",
@@ -1054,7 +1055,9 @@ function ExchangeForm() {
           } : {}),
         }),
       });
-      setMessage("Exchange saved successfully.");
+      setMessage(receiptPaise > 0 && selectedCustody
+        ? `Exchange saved. ${rupees(String(receiptPaise))} cash credited to ${selectedCustody.name}.`
+        : "Exchange saved successfully.");
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Unable to save exchange");
     }
@@ -1082,19 +1085,19 @@ function ExchangeForm() {
           <p className="eyebrow">Cash received, if received now</p>
           <div className="form-grid">
             <label>Cash received (₹)<input inputMode="decimal" value={received} onChange={(event) => setReceived(event.target.value)} placeholder="0.00" /></label>
-            <label>Received by<input required={receiptPaise > 0} value={receivedBy} onChange={(event) => setReceivedBy(event.target.value)} /></label>
-            {receiptPaise > 0 && custodies.map((custody) => <label key={custody.id}>Allocate to {custody.name} (₹)<input inputMode="decimal" value={receiptAllocations[custody.id] ?? ""} onChange={(event) => setReceiptAllocations((current) => ({ ...current, [custody.id]: event.target.value }))} placeholder="0.00" /></label>)}
+            <label>Received by (person)<input required={receiptPaise > 0} value={receivedBy} onChange={(event) => setReceivedBy(event.target.value)} placeholder="Name of the person receiving cash" /></label>
+            {receiptPaise > 0 && <label>Received by (cash ledger)<select aria-label="Received by cash ledger" value={receiptCustodyId} onChange={(event) => setReceiptCustodyId(event.target.value)} required><option value="">Select Home or Office ledger</option>{custodies.map((custody) => <option value={custody.id} key={custody.id}>{custody.name} · current balance {rupees(custody.balancePaise)}</option>)}</select></label>}
           </div>
-          {receiptPaise > 0 && <div className={`split-check ${splitMatches ? "match" : "mismatch"}`}>{splitMatches ? "Cash fully assigned to custody ledgers" : `Remainder / mismatch: ${rupees(String(receiptPaise - splitPaise))}`}</div>}
+          {receiptPaise > 0 && <div className={`split-check ${splitMatches ? "match" : "mismatch"}`}>{splitMatches ? `The full receipt will be credited immediately to ${custodies.find((custody) => custody.id === receiptCustodyId)?.name}.` : "Choose the Home or Office ledger that physically received the cash."}</div>}
           <div className="distribution-progress"><div><span>Distribution progress</span><strong>{receiptPaise ? `${Math.min(100, Math.round(splitPaise / receiptPaise * 100))}%` : "Not started"}</strong></div><span className="progress-track"><i style={{ width: `${receiptPaise ? Math.min(100, splitPaise / receiptPaise * 100) : 0}%` }} /></span></div>
-          <div className="exchange-submit"><span>{receiptPaise > 0 && !splitMatches ? "Assign the full receipt to custody accounts to continue." : "Cash is recorded at the selected location(s) with pending custodian acknowledgement."}</span><button className="primary-button" type="submit" disabled={receiptPaise > 0 && (!splitMatches || !custodies.length)}>Review and save</button></div>
+          <div className="exchange-submit"><span>{receiptPaise > 0 ? "Cash is credited to the selected ledger immediately. Use Cash register → Move / spend to record later movements." : "Add cash received now, or save the bank transfer by itself."}</span><button className="primary-button" type="submit" disabled={optionsLoading || (receiptPaise > 0 && (!splitMatches || !custodies.length))}>Review and save</button></div>
         </form>
       </section>
     </main>
   );
 }
 
-function CustodyPage({ cashRegister = false, userRole }: { cashRegister?: boolean; userRole?: UserRole }) {
+function CustodyPage({ cashRegister = false, userRole, focusLedger }: { cashRegister?: boolean; userRole?: UserRole; focusLedger?: "home" | "office" }) {
   const [accounts, setAccounts] = useState<Array<{ id: string; name: string; balancePaise: string; active?: boolean }>>([]);
   const [entries, setEntries] = useState<Array<{
     id: string;
@@ -1120,6 +1123,7 @@ function CustodyPage({ cashRegister = false, userRole }: { cashRegister?: boolea
   const [acknowledging, setAcknowledging] = useState("");
   const [message, setMessage] = useState("");
   const [transferOpen, setTransferOpen] = useState(false);
+  const [transferSourceId, setTransferSourceId] = useState("");
   const loadCustody = useCallback(async () => {
     try {
       setLoading(true);
@@ -1129,7 +1133,13 @@ function CustodyPage({ cashRegister = false, userRole }: { cashRegister?: boolea
         api("/api/dashboard/summary"),
         api("/api/custody/entries"),
       ]);
-      setAccounts(custody.items.filter((account: { active?: boolean }) => account.active !== false));
+      const activeAccounts = custody.items.filter((account: { active?: boolean }) => account.active !== false);
+      const focusedAccount = focusLedger
+        ? activeAccounts.find((account: { name: string }) => focusLedger === "home" ? /home/i.test(account.name) : /office/i.test(account.name))
+        : undefined;
+      if (focusLedger && !focusedAccount) throw new Error(`${focusLedger === "home" ? "Home Custody" : "Office Cash Box"} ledger is unavailable.`);
+      setAccounts(activeAccounts);
+      if (focusedAccount) setSelectedAccount(focusedAccount.id);
       setSummary(dashboard);
       setEntries(ledger.items);
     } catch (caught) {
@@ -1137,12 +1147,13 @@ function CustodyPage({ cashRegister = false, userRole }: { cashRegister?: boolea
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [focusLedger]);
   useEffect(() => { void loadCustody(); }, [loadCustody]);
-  const title = cashRegister ? "Cash register" : "Custody accounts";
+  const title = cashRegister ? "Cash register" : focusLedger === "home" ? "Home Custody" : focusLedger === "office" ? "Office Cash Box" : "Custody accounts";
   if (loading) return <main className="workspace-main"><div className="list-skeleton"><div /><div /><div /></div></main>;
   if (error) return <main className="workspace-main"><div className="inline-error" role="alert">{error}<button onClick={() => location.reload()}>Retry</button></div></main>;
   const cashTotal = accounts.reduce((sum, account) => sum + BigInt(account.balancePaise), 0n);
+  const displayedAccounts = focusLedger ? accounts.filter((account) => account.id === selectedAccount) : accounts;
   const visibleEntries = entries.filter((entry) => !selectedAccount || entry.custodyId === selectedAccount);
   async function acknowledge(entry: (typeof entries)[number]) {
     const acknowledgement = window.prompt(`Confirm cash received by ${entry.handedTo ?? "custodian"}:`);
@@ -1199,13 +1210,13 @@ function CustodyPage({ cashRegister = false, userRole }: { cashRegister?: boolea
   }
   return (
     <main className="workspace-main">
-      <header className="page-heading"><div><p className="eyebrow">Cash control</p><h1>{title}</h1><p>Separate cash-in-hand balances and acknowledged custodian entries</p></div><div className="page-actions">{userRole !== "CEO" && <button className="secondary-button" type="button" onClick={() => setTransferOpen(true)}>Cash Distribution & Transfers</button>}<a className="primary-button" href="#exchange"><Plus size={16} /> New exchange</a></div></header>
+      <header className="page-heading"><div><p className="eyebrow">Cash control</p><h1>{title}</h1><p>{focusLedger ? `Review this ledger's transactions or move / spend cash directly from ${title}.` : "Choose the ledger holding cash to move it to Home, Office, or another place, or record cash spent."}</p></div><div className="page-actions">{userRole !== "CEO" && <button className="secondary-button" type="button" onClick={() => { setTransferSourceId(focusLedger ? selectedAccount : ""); setTransferOpen(true); }}>Cash Distribution &amp; Transfers</button>}<a className="primary-button" href="#exchange"><Plus size={16} /> New exchange</a></div></header>
       {message && <div className="inline-success" role="status">{message}</div>}
       {cashRegister && <section className="cash-register-summary"><div><span>Cash in custody</span><strong>{rupees(cashTotal.toString())}</strong></div><div><span>Unallocated cash</span><strong>{rupees(summary?.unallocatedPaise ?? "0")}</strong></div><div><span>Physical count</span><strong>Not counted</strong></div><button className="secondary-button"><ClipboardCheck size={16} /> Count and close</button></section>}
       {!accounts.length ? <section className="panel"><EmptyState title="No custody accounts" detail="Add named custody accounts before distributing receipt cash." /></section> : (
-        <div className="custody-card-grid">{accounts.map((account) => <article className="panel custody-card" key={account.id}><div className="custody-card-header"><span className="kpi-icon blue"><Wallet size={17} /></span></div><p>{account.name}</p><strong>{rupees(account.balancePaise)}</strong><small>Own ledger balance · acknowledged entries</small><button className="text-button" type="button" onClick={() => { setSelectedAccount(account.id); document.getElementById("custody-ledger-history")?.scrollIntoView({ behavior: "smooth" }); }}>View transactions <ArrowUpRight size={14} /></button></article>)}</div>
+        <div className="custody-card-grid">{displayedAccounts.map((account) => <article className="panel custody-card" key={account.id}><div className="custody-card-header"><span className="kpi-icon blue"><Wallet size={17} /></span></div><p>{account.name}</p><strong>{rupees(account.balancePaise)}</strong><small>Available cash balance</small><div className="custody-card-actions">{userRole !== "CEO" && !/cash pool/i.test(account.name) && <button className="secondary-button" type="button" aria-label={`Move or spend cash from ${account.name}`} onClick={() => { setTransferSourceId(account.id); setTransferOpen(true); }}><ArrowLeftRight size={13} /> Move / spend</button>}<button className="text-button" type="button" onClick={() => { setSelectedAccount(account.id); document.getElementById("custody-ledger-history")?.scrollIntoView({ behavior: "smooth" }); }}>View transactions <ArrowUpRight size={14} /></button></div></article>)}</div>
       )}
-      <section id="custody-ledger-history" className="panel table-panel"><div className="list-toolbar"><PanelTitle eyebrow="Cash distribution ledger" title="Cash activity" /><div className="panel-actions"><label>Cash ledger<select aria-label="Filter cash ledger by account" value={selectedAccount} onChange={(event) => setSelectedAccount(event.target.value)}><option value="">All ledgers</option>{accounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></label><button className="secondary-button" type="button" onClick={exportEntries} disabled={!visibleEntries.length}>Download CSV</button></div></div>
+      <section id="custody-ledger-history" className="panel table-panel"><div className="list-toolbar"><PanelTitle eyebrow={focusLedger ? title : "Cash distribution ledger"} title={focusLedger ? `${title} activity` : "Cash activity"} /><div className="panel-actions"><label>Cash ledger<select aria-label="Filter cash ledger by account" value={selectedAccount} disabled={Boolean(focusLedger)} onChange={(event) => setSelectedAccount(event.target.value)}>{!focusLedger && <option value="">All ledgers</option>}{accounts.filter((account) => !focusLedger || account.id === selectedAccount).map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></label><button className="secondary-button" type="button" onClick={exportEntries} disabled={!visibleEntries.length}>Download CSV</button></div></div>
         {!visibleEntries.length ? <EmptyState title="No cash activity recorded" detail="Acknowledged distributions and other cash ledger movements will appear here." /> : <div className="vendor-table-wrap"><table className="data-table"><thead><tr><th>Date</th><th>Cash ledger</th><th>Movement</th><th>Amount</th><th>Balance after</th><th>Entry / recipient</th><th>Status</th><th /></tr></thead><tbody>{visibleEntries.map((entry) => {
           const movementLabel = entry.direction === "in" ? "Cash in" : entry.reason === "custody-transfer" ? "Cash transfer" : "Cash out";
           const counterparty = entry.counterparty ?? entry.handedTo ?? entry.reason.replaceAll("_", " ");
@@ -1213,19 +1224,21 @@ function CustodyPage({ cashRegister = false, userRole }: { cashRegister?: boolea
           return <tr key={entry.id}><td>{new Date(entry.date).toLocaleDateString("en-IN")}</td><td>{entry.custodyName}</td><td><span className={`entry-type ${entry.direction === "in" ? "receipt" : "transfer"}`}>{movementLabel}</span></td><td className="amount-cell">{rupees(entry.amountPaise)}</td><td className="amount-cell">{rupees(entry.runningPaise)}</td><td><strong>{counterparty}</strong><small>{details || "—"}</small></td><td><span className="status-pill">{entry.state.replaceAll("_", " ").toLowerCase()}</span></td><td>{entry.state === "PENDING_ACKNOWLEDGEMENT" && entry.reason === "distribution" ? <button className="text-button" type="button" disabled={acknowledging === entry.id} onClick={() => void acknowledge(entry)}>{acknowledging === entry.id ? "Saving…" : "Acknowledge"}</button> : "—"}</td></tr>;
         })}</tbody></table></div>}
       </section>
-      {transferOpen && <CashDistributionTransferModal accounts={accounts} unallocatedPaise={summary?.unallocatedPaise ?? "0"} userRole={userRole} onClose={() => setTransferOpen(false)} onSaved={async () => { setTransferOpen(false); setMessage("Cash ledger updated."); await loadCustody(); }} />}
+      {transferOpen && <CashDistributionTransferModal accounts={accounts} initialSourceId={transferSourceId} unallocatedPaise={summary?.unallocatedPaise ?? "0"} userRole={userRole} onClose={() => setTransferOpen(false)} onSaved={async () => { setTransferOpen(false); setMessage("Cash ledger updated."); await loadCustody(); }} />}
     </main>
   );
 }
 
 function CashDistributionTransferModal({
   accounts,
+  initialSourceId,
   unallocatedPaise,
   userRole,
   onClose,
   onSaved,
 }: {
   accounts: Array<{ id: string; name: string; balancePaise: string; active?: boolean }>;
+  initialSourceId: string;
   unallocatedPaise: string;
   userRole?: UserRole;
   onClose: () => void;
@@ -1235,7 +1248,7 @@ function CashDistributionTransferModal({
   const cashAccounts = accounts.filter((account) => account.active !== false && !/cash pool/i.test(account.name));
   const home = cashAccounts.find((account) => /home/i.test(account.name));
   const office = cashAccounts.find((account) => /office/i.test(account.name));
-  const [fromCustodyId, setFromCustodyId] = useState("");
+  const [fromCustodyId, setFromCustodyId] = useState(initialSourceId);
   const [toCustodyId, setToCustodyId] = useState("");
   const [destinationMode, setDestinationMode] = useState<"custody" | "external">("custody");
   const [externalDestination, setExternalDestination] = useState("");
@@ -1333,7 +1346,7 @@ function CashDistributionTransferModal({
     <div className="modal-backdrop" role="presentation">
       <section className="modal-panel cash-transfer-modal" role="dialog" aria-modal="true" aria-labelledby="cash-transfer-title">
         <div className="panel-heading"><h2 id="cash-transfer-title">Cash Distribution &amp; Transfers</h2><button className="icon-button" type="button" aria-label="Close" onClick={onClose}><X size={18} /></button></div>
-        <div className="ledger-tabs"><button type="button" className={tab === "split" ? "active" : ""} onClick={() => setTab("split")}>Split Unallocated Pool</button><button type="button" className={tab === "transfer" ? "active" : ""} onClick={() => setTab("transfer")}>Cash Movement</button></div>
+        <div className="ledger-tabs"><button type="button" className={tab === "split" ? "active" : ""} onClick={() => setTab("split")}>Split Unallocated Pool</button><button type="button" className={tab === "transfer" ? "active" : ""} onClick={() => setTab("transfer")}>Move / spend cash</button></div>
         {tab === "split" ? (
           <form className="cash-transfer-form" onSubmit={submitSplit}>
             <p className="cash-transfer-intro">Allocate unassigned receipts to any active cash ledger. The original receipt and each custody entry remain linked.</p>
@@ -1346,8 +1359,8 @@ function CashDistributionTransferModal({
           </form>
         ) : (
           <form className="cash-transfer-form" onSubmit={submit}>
-            <p className="cash-transfer-intro">Record every dated cash movement from its source. Ledger-to-ledger moves create matching debit and credit entries; cash spent or handed elsewhere creates a named outgoing entry.</p>
-            <label>Cash paid from<select aria-label="Cash paid from" value={source?.id ?? ""} onChange={(event) => setFromCustodyId(event.target.value)} required><option value="" disabled>Select source ledger</option>{cashAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {rupees(account.balancePaise)}</option>)}</select></label>
+            <p className="cash-transfer-intro">Start with the ledger holding the cash. Choose another ledger to transfer it, or choose an outside person or place to record cash spent.</p>
+            <label>Cash source ledger<select aria-label="Cash paid from" value={source?.id ?? ""} onChange={(event) => setFromCustodyId(event.target.value)} required><option value="" disabled>Select source ledger</option>{cashAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · available {rupees(account.balancePaise)}</option>)}</select></label>
             <label>Movement type<select aria-label="Movement type" value={destinationMode} onChange={(event) => setDestinationMode(event.target.value as "custody" | "external")}><option value="custody">Move to another cash ledger</option><option value="external">Pay / hand cash to a place or person</option></select></label>
             {destinationMode === "custody" ? (
               <label>Cash received at<select aria-label="Cash received at" value={destination?.id ?? ""} onChange={(event) => setToCustodyId(event.target.value)} required><option value="" disabled>Select destination ledger</option>{cashAccounts.filter((account) => account.id !== source?.id).map((account) => <option value={account.id} key={account.id}>{account.name} · {rupees(account.balancePaise)}</option>)}</select></label>
@@ -1629,6 +1642,7 @@ function CommandPalette({ onClose }: { onClose: () => void }) {
     { title: "Dashboard", href: "#dashboard" }, { title: "Vendors", href: "#vendors" },
     { title: "Exchanges", href: "#exchanges" }, { title: "Cash register", href: "#cash" },
     { title: "Custody", href: "#custody" }, { title: "Approvals", href: "#approvals" },
+    { title: "Home Custody", href: "#custody/home" }, { title: "Office Cash Box", href: "#custody/office" },
     { title: "Day close", href: "#day-close" }, { title: "Reports", href: "#reports" },
     { title: "Audit log", href: "#audit" },
   ];
@@ -1751,12 +1765,15 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   }, []);
 
   const vendorMatch = route.match(/^vendor\/(.+)$/);
+  const focusLedger = route === "custody/home" ? "home" : route === "custody/office" ? "office" : undefined;
   const routePages: Record<string, { title: string; eyebrow: string; detail: string }> = {
     dashboard: { title: "Dashboard", eyebrow: "Overview", detail: "Your ledger position at a glance" },
     vendors: { title: "Vendors", eyebrow: "Ledgers", detail: "Vendor balances and account records" },
     exchanges: { title: "Exchanges", eyebrow: "Ledgers", detail: "Transfers and cash receipts" },
     cash: { title: "Cash register", eyebrow: "Ledgers", detail: "Cash-in-hand activity and reconciliation" },
     custody: { title: "Custody", eyebrow: "Ledgers", detail: "Named cash custodian balances" },
+    "custody/home": { title: "Home Custody", eyebrow: "Cash ledgers", detail: "Home cash balance, movements and activity" },
+    "custody/office": { title: "Office Cash Box", eyebrow: "Cash ledgers", detail: "Office cash balance, movements and activity" },
     approvals: { title: "Approvals", eyebrow: "Control", detail: "Review requests that need your decision" },
     "day-close": { title: "Day close", eyebrow: "Control", detail: "Count, reconcile and close the day" },
     reports: { title: "Reports", eyebrow: "Control", detail: "Statements and reconciliation exports" },
@@ -1770,7 +1787,11 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
       { id: "vendors", label: "Vendors", icon: <Users size={18} /> },
       { id: "exchanges", label: "Exchanges", icon: <ArrowLeftRight size={18} /> },
       { id: "cash", label: "Cash register", icon: <Wallet size={18} /> },
-      { id: "custody", label: "Custody", icon: <Home size={18} /> },
+    ] },
+    { title: "Cash ledgers", items: [
+      { id: "custody", label: "All custody", icon: <Wallet size={18} /> },
+      { id: "custody/home", label: "Home Custody", icon: <Home size={18} /> },
+      { id: "custody/office", label: "Office Cash Box", icon: <Building2 size={18} /> },
     ] },
     { title: "Control", items: [
       { id: "approvals", label: "Approvals", icon: <ClipboardCheck size={18} /> },
@@ -1788,6 +1809,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   if (route === "vendors") content = <Vendors userRole={user?.role} />;
   else if (route === "exchange") content = <ExchangeForm />;
   else if (vendorMatch) content = <VendorLedger id={vendorMatch[1]} userRole={user?.role} />;
+  else if (focusLedger) content = <CustodyPage userRole={user?.role} focusLedger={focusLedger} />;
   else if (route === "custody") content = <CustodyPage userRole={user?.role} />;
   else if (route === "cash") content = <CustodyPage cashRegister userRole={user?.role} />;
   else if (route === "exchanges") content = <ExchangesPage dateFilter={dateFilter} onDateFilterChange={setDateFilter} />;
@@ -1806,9 +1828,9 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
         <a className="workspace-brand" href="#dashboard"><img className="workspace-brand-logo" src="/swift_logo.png" alt="" /><span className="workspace-brand-copy"><strong>Swift Strips India</strong><small>Private Limited · Cash ledger</small></span></a>
         <div className="workspace-switch"><img className="workspace-switch-logo" src="/swift_logo.png" alt="" /><div><strong>Swift Strips India</strong><small>Private Limited · Finance</small></div><ChevronDown size={15} /></div>
         <nav className="sidebar-nav" aria-label="Workspace navigation">
-          {navGroups.map((group) => <section className="nav-group" key={group.title}><span className="nav-group-label">{group.title}</span>{group.items.map((item) => {
+          {navGroups.map((group) => <section className={`nav-group ${group.title === "Cash ledgers" ? "nav-group-cash-ledgers" : ""}`} key={group.title}><span className="nav-group-label">{group.title}</span>{group.items.map((item) => {
             const active = route === item.id || (vendorMatch && item.id === "vendors");
-            return <a className={`sidebar-link ${active ? "active" : ""}`} href={`#${item.id}`} key={item.id} title={sidebarCollapsed ? item.label : undefined} aria-current={active ? "page" : undefined} onClick={() => setMobileNavOpen(false)}>{item.icon}<span>{item.label}</span>{item.id === "approvals" && approvalCount > 0 && <b className="nav-count">{approvalCount}</b>}</a>;
+            return <a className={`sidebar-link ${item.id.startsWith("custody/") ? "cash-ledger-link" : ""} ${active ? "active" : ""}`} href={`#${item.id}`} key={item.id} title={sidebarCollapsed ? item.label : undefined} aria-current={active ? "page" : undefined} onClick={() => setMobileNavOpen(false)}>{item.icon}<span>{item.label}</span>{item.id === "approvals" && approvalCount > 0 && <b className="nav-count">{approvalCount}</b>}</a>;
           })}</section>)}
         </nav>
         <div className="sidebar-bottom">
@@ -1832,7 +1854,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
         <a className={route === "dashboard" ? "active" : ""} href="#dashboard"><LayoutDashboard size={18} /><span>Home</span></a>
         <a className={route === "vendors" || vendorMatch ? "active" : ""} href="#vendors"><Users size={18} /><span>Vendors</span></a>
         <a className="mobile-new-tab" href="#exchange"><span><Plus size={21} /></span><span>New</span></a>
-        <a className={route === "cash" || route === "custody" ? "active" : ""} href="#cash"><Wallet size={18} /><span>Cash</span></a>
+        <a className={route === "cash" || route === "custody" || Boolean(focusLedger) ? "active" : ""} href="#cash"><Wallet size={18} /><span>Cash</span></a>
         <button className={moreOpen ? "active" : ""} onClick={() => setMoreOpen((open) => !open)}><MoreHorizontal size={18} /><span>More</span></button>
       </nav>
       {moreOpen && <div className="mobile-more-menu">{navGroups.flatMap((group) => group.items).filter((item) => !["dashboard", "vendors", "cash"].includes(item.id)).map((item) => <a href={`#${item.id}`} onClick={() => setMoreOpen(false)} key={item.id}>{item.icon}{item.label}</a>)}<button type="button" onClick={() => { setMoreOpen(false); setPasswordChangeOpen(true); }}><KeyRound size={16} />Change password</button></div>}

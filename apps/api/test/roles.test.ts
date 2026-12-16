@@ -55,6 +55,25 @@ describe("server role permissions", () => {
     expect(response.status).toBe(400);
   });
 
+  it("rejects exchange cash allocations above the received amount", async () => {
+    const response = await request(app).post("/exchanges").set("x-test-role", "ACCOUNTS").send({
+      vendorId: "vendor-a",
+      date: "2026-12-10",
+      amountPaise: 100000,
+      utr: "UTR123456",
+      purpose: "Site expenses",
+      idempotencyKey: "00000000-0000-4000-8000-000000000011",
+      receipt: {
+        amountPaise: 50000,
+        receivedBy: "Office custodian",
+        idempotencyKey: "00000000-0000-4000-8000-000000000012",
+        distributions: [{ custodyId: "office", amountPaise: 50001, handedTo: "Office custodian" }],
+      },
+    });
+
+    expect(response.status).toBe(400);
+  });
+
   it("requires a valid destination and purpose for custody cash movements", async () => {
     const base = {
       fromCustodyId: "office",

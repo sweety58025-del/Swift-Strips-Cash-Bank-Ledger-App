@@ -1371,10 +1371,13 @@ app.post("/receipts", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
     await client.query(`INSERT INTO "CashReceipt" ("id","vendorId","userId","date","amountPaise","receivedBy","purpose","state","idempotencyKey","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
       [id, parsed.data.vendorId, req.user?.id ?? "seed-owner", parsed.data.date, parsed.data.amountPaise, parsed.data.receivedBy, parsed.data.purpose, status, parsed.data.idempotencyKey]);
     for (const distribution of parsed.data.distributions ?? []) {
-      await client.query(`INSERT INTO "CashDistribution" ("id","receiptId","custodyId","amountPaise","date","handedTo","acknowledged","state","idempotencyKey","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,false,'PENDING_ACKNOWLEDGEMENT',$7,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
-        [`dist-${randomUUID()}`, id, distribution.custodyId, distribution.amountPaise, parsed.data.date, distribution.handedTo, randomUUID()]);
+      await client.query(`INSERT INTO "CashDistribution" ("id","receiptId","custodyId","amountPaise","date","handedTo","acknowledgement","acknowledged","state","idempotencyKey","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,$7,true,'ACKNOWLEDGED',$8,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+        [`dist-${randomUUID()}`, id, distribution.custodyId, distribution.amountPaise, parsed.data.date, distribution.handedTo, distribution.handedTo, randomUUID()]);
     }
-    await audit(req.user?.id, "CREATE_RECEIPT", "CashReceipt", id, null, parsed.data, req.ip, client);
+    await audit(req.user?.id, "CREATE_RECEIPT", "CashReceipt", id, null, {
+      ...parsed.data,
+      creditedToCustody: (parsed.data.distributions ?? []).map(({ custodyId, amountPaise }) => ({ custodyId, amountPaise })),
+    }, req.ip, client);
     await client.query("COMMIT");
     res.status(201).json({ id });
   } catch (error: any) {
@@ -1687,12 +1690,13 @@ app.post("/exchanges", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
       for (const distribution of data.receipt.distributions) {
         await client.query(`
           INSERT INTO "CashDistribution" (
-            "id","receiptId","custodyId","amountPaise","date","handedTo","acknowledged",
+            "id","receiptId","custodyId","amountPaise","date","handedTo","acknowledgement","acknowledged",
             "state","idempotencyKey","createdAt","updatedAt"
-          ) VALUES ($1,$2,$3,$4,$5,$6,false,'PENDING_ACKNOWLEDGEMENT',$7,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,true,'ACKNOWLEDGED',$8,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
         `, [
           `dist-${randomUUID()}`, receiptId, distribution.custodyId,
-          distribution.amountPaise, data.receipt.date ?? data.date, distribution.handedTo, randomUUID(),
+          distribution.amountPaise, data.receipt.date ?? data.date, distribution.handedTo,
+          distribution.handedTo, randomUUID(),
         ]);
       }
     }
@@ -1708,7 +1712,16 @@ app.post("/exchanges", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
       VALUES ($1,$2,'CREATE_EXCHANGE','Exchange',$3,$4,$5,CURRENT_TIMESTAMP)
     `, [
       `audit-${randomUUID()}`, req.user?.id ?? null, exchangeId,
-      JSON.stringify({ transferId, receiptId }), req.ip ?? null,
+      JSON.stringify({
+        transferId,
+        receiptId,
+        cashReceipt: data.receipt ? {
+          amountPaise: data.receipt.amountPaise,
+          receivedBy: data.receipt.receivedBy,
+          creditedToCustody: data.receipt.distributions.map(({ custodyId, amountPaise }) => ({ custodyId, amountPaise })),
+          creditedImmediately: data.receipt.distributions.length > 0,
+        } : null,
+      }), req.ip ?? null,
     ]);
 
     await client.query("COMMIT");

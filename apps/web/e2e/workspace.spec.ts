@@ -264,14 +264,21 @@ test("saves the transfer and cash distribution through one exchange request", as
   await page.getByLabel("Transfer amount (₹)").fill("100");
   await page.getByLabel("UTR / reference").fill("UTR123456");
   await page.getByLabel("Cash received (₹)").fill("50");
-  await page.getByLabel("Allocate to Home Custody (₹)").fill("50");
+  await expect(page.getByLabel("Received by cash ledger")).toContainText("Home Custody");
+  await expect(page.getByLabel("Received by cash ledger")).toContainText("Office Cash Box");
+  await page.getByLabel("Received by (person)").fill("Office custodian");
+  await page.getByLabel("Received by cash ledger").selectOption("office");
   await page.getByRole("button", { name: "Review and save" }).click();
 
-  await expect(page.getByRole("status")).toHaveText("Exchange saved successfully.");
+  await expect(page.getByRole("status")).toHaveText("Exchange saved. ₹50 cash credited to Office Cash Box.");
   expect(submitted).toMatchObject({
     vendorId: "vendor-1",
     amountPaise: 10000,
-    receipt: { amountPaise: 5000, distributions: [{ custodyId: "home", amountPaise: 5000 }] },
+    receipt: {
+      amountPaise: 5000,
+      receivedBy: "Office custodian",
+      distributions: [{ custodyId: "office", amountPaise: 5000, handedTo: "Office custodian" }],
+    },
   });
 });
 
@@ -503,11 +510,48 @@ test("opens mobile navigation as a drawer and closes after page selection", asyn
   await page.getByRole("button", { name: "Open navigation" }).click();
   await expect(sidebar).toBeVisible();
   await expect(sidebar.getByRole("link", { name: "Vendors" })).toBeVisible();
+  await expect(sidebar.getByRole("link", { name: "Home Custody", exact: true })).toBeVisible();
+  await expect(sidebar.getByRole("link", { name: "Office Cash Box", exact: true })).toBeVisible();
   await sidebar.getByRole("link", { name: "Vendors" }).click();
 
   await expect(page).toHaveURL(/#vendors$/);
   await expect(sidebar).toBeHidden();
   await expect(page.getByRole("heading", { name: "Vendors", exact: true })).toBeVisible();
+});
+
+test("opens focused Home and Office cash ledgers from navigation with working actions", async ({ page }) => {
+  await page.route("**/api/custody", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [
+      { id: "home-ledger", name: "Home Custody", balancePaise: "400000" },
+      { id: "office-ledger", name: "Office Cash Box", balancePaise: "250000" },
+    ] }),
+  }));
+  await page.route("**/api/custody/entries", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [] }),
+  }));
+  await page.goto("/#dashboard");
+
+  await page.getByRole("link", { name: "Home Custody", exact: true }).click();
+  await expect(page).toHaveURL(/#custody\/home$/);
+  await expect(page.getByRole("heading", { name: "Home Custody", exact: true })).toBeVisible();
+  await expect(page.getByRole("article").filter({ hasText: "Home Custody" })).toContainText("₹4,000");
+  await expect(page.getByRole("article").filter({ hasText: "Office Cash Box" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Move or spend cash from Home Custody" }).click();
+  const homeDialog = page.getByRole("dialog", { name: "Cash Distribution & Transfers" });
+  await expect(homeDialog.getByLabel("Cash paid from")).toHaveValue("home-ledger");
+  await homeDialog.getByRole("button", { name: "Close" }).click();
+
+  await page.getByRole("link", { name: "Office Cash Box", exact: true }).click();
+  await expect(page).toHaveURL(/#custody\/office$/);
+  await expect(page.getByRole("heading", { name: "Office Cash Box", exact: true })).toBeVisible();
+  await expect(page.getByRole("article").filter({ hasText: "Office Cash Box" })).toContainText("₹2,500");
+  await page.getByRole("button", { name: "Move or spend cash from Office Cash Box" }).click();
+  const officeDialog = page.getByRole("dialog", { name: "Cash Distribution & Transfers" });
+  await expect(officeDialog.getByLabel("Cash paid from")).toHaveValue("office-ledger");
 });
 
 test("records a vendor opening balance from the Vendors transaction dialog", async ({ page }) => {
@@ -573,9 +617,9 @@ test("records an Office/Home transfer from Cash Distribution & Transfers", async
   await expect.poll(() => submitted).toHaveLength(1);
   expect(submitted[0]).toMatchObject({ fromCustodyId: "home-ledger", toCustodyId: "office-ledger", amountPaise: 200000 });
 
-  await page.getByRole("button", { name: "Cash Distribution & Transfers" }).click();
+  await page.getByRole("article").filter({ hasText: "Office Cash Box" }).getByRole("button", { name: "Move or spend cash from Office Cash Box" }).click();
   const reverseDialog = page.getByRole("dialog", { name: "Cash Distribution & Transfers" });
-  await reverseDialog.getByLabel("Cash paid from").selectOption("office-ledger");
+  await expect(reverseDialog.getByLabel("Cash paid from")).toHaveValue("office-ledger");
   await reverseDialog.getByLabel("Amount to Pay (₹)").fill("500");
   await reverseDialog.getByRole("button", { name: "Record Transfer" }).click();
   await expect.poll(() => submitted).toHaveLength(2);
@@ -705,7 +749,8 @@ test("assigns a manual vendor cash receipt to the selected custody ledger", asyn
   await dialog.getByLabel("Vendor", { exact: true }).selectOption("vendor-1");
   await dialog.getByLabel("Entry type").selectOption("CASH_RECEIPT");
   await dialog.getByLabel("Amount (₹)").fill("5000000");
-  await dialog.getByLabel("Cash received at").selectOption("home-ledger");
+  await dialog.getByLabel("Received by (cash ledger)").selectOption("home-ledger");
+  await expect(dialog.getByText("The receipt will be credited immediately to Home Custody.")).toBeVisible();
   await dialog.getByRole("button", { name: "Record ledger entry" }).click();
 
   await expect.poll(() => submitted?.amountPaise).toBe(500000000);
