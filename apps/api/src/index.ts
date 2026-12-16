@@ -17,6 +17,7 @@ import { encryptVendorAccountNo, hashVendorAccountNo } from "./vendor-account-se
 const app = express();
 const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL ?? "postgresql://swift:swift@localhost:5432/swift_ledger",
+  options: "-c timezone=UTC",
 });
 const webDistDir = process.env.WEB_DIST_DIR
   ?? (process.env.NODE_ENV === "production" ? resolve(__dirname, "../../web/dist") : undefined);
@@ -155,14 +156,119 @@ function openingSchema() {
     amountPaise: z.number().int().nonnegative(),
     asOfDate: z.string().refine(isValidDateInput, "Invalid as-of date"),
     note: z.string().trim().optional(),
-  }).refine((opening) => opening.asOfDate <= new Date().toISOString().slice(0, 10), "Opening balance cannot be future dated");
+  }).refine((opening) => opening.asOfDate <= businessDateNow(), "Opening balance cannot be future dated");
+}
+
+class MoneyConflictError extends Error {
+  constructor(message: string, readonly details?: Record<string, unknown>) {
+    super(message);
+  }
+}
+
+function isMoneyConflict(error: unknown): error is MoneyConflictError {
+  return error instanceof MoneyConflictError;
+}
+
+function businessDateNow() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((value) => value.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
+function businessDateFrom(value: string | Date) {
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}/.test(value)) return value.slice(0, 10);
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(value));
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
+function normalizeUtr(utr: string) {
+  return utr.replace(/\s+/g, "").toUpperCase();
+}
+
+async function assertDayOpen(client: pg.PoolClient, date: string) {
+  const result = await client.query(
+    `SELECT 1 FROM "DayClose" WHERE ("date" AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date=$1::date AND "status"='APPROVED' LIMIT 1`,
+    [date],
+  );
+  if (result.rowCount) throw new MoneyConflictError("Cannot post a money event on an approved closed day");
+}
+
+async function lockCustodyAccounts(client: pg.PoolClient, custodyIds: string[]) {
+  for (const custodyId of [...new Set(custodyIds)].sort()) {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`custody-account:${custodyId}`]);
+  }
+}
+
+async function assertCustodyBalanceAfterOutflow(
+  client: pg.PoolClient,
+  custodyId: string,
+  effectiveDate: string,
+  amountPaise: bigint,
+): Promise<bigint> {
+  const result = await client.query(`
+    SELECT event."effectiveDate",SUM(event."deltaPaise") AS "deltaPaise"
+    FROM (
+      SELECT ("date" AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date AS "effectiveDate",
+        CASE WHEN "direction"='in' THEN "amountPaise" ELSE -"amountPaise" END AS "deltaPaise"
+      FROM "CustodyEntry"
+      WHERE "custodyId"=$1 AND "reason"<>'distribution'
+      UNION ALL
+      SELECT ("date" AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date,
+        "amountPaise"
+      FROM "CashDistribution"
+      WHERE "custodyId"=$1 AND "acknowledged"=true
+      UNION ALL
+      SELECT reversal."date",-reversal."amountPaise"
+      FROM "CashDistributionReversal" reversal
+      JOIN "CashDistribution" distribution ON distribution."id"=reversal."distributionId"
+      WHERE distribution."custodyId"=$1 AND distribution."acknowledged"=true
+    ) event
+    GROUP BY event."effectiveDate"
+    ORDER BY event."effectiveDate"
+  `, [custodyId]);
+  let running = 0n;
+  let proposedOutflowApplied = false;
+  let balanceBeforeOutflow = 0n;
+  for (const row of result.rows) {
+    const eventDate = businessDateFrom(row.effectiveDate);
+    if (!proposedOutflowApplied && eventDate > effectiveDate) {
+      balanceBeforeOutflow = running;
+      running -= amountPaise;
+      proposedOutflowApplied = true;
+      if (running < 0n) throw new MoneyConflictError(`Cash balance would be negative on ${effectiveDate}`);
+    }
+    running += BigInt(row.deltaPaise);
+    if (!proposedOutflowApplied && eventDate === effectiveDate) {
+      balanceBeforeOutflow = running;
+      running -= amountPaise;
+      proposedOutflowApplied = true;
+    }
+    if (running < 0n) throw new MoneyConflictError(`Cash balance would be negative on ${eventDate}`);
+  }
+  if (!proposedOutflowApplied) {
+    balanceBeforeOutflow = running;
+    running -= amountPaise;
+    if (running < 0n) throw new MoneyConflictError(`Cash balance would be negative on ${effectiveDate}`);
+  }
+  return balanceBeforeOutflow;
 }
 
 async function requiresOpeningApproval(client: pg.PoolClient, asOfDate: string, amountPaise: number) {
   const threshold = BigInt(process.env.OPENING_APPROVAL_THRESHOLD_PAISE ?? "20000000");
   if (BigInt(amountPaise) > threshold) return true;
   const closed = await client.query(
-    `SELECT 1 FROM "DayClose" WHERE "date"::date=$1::date AND "status"='APPROVED' LIMIT 1`,
+    `SELECT 1 FROM "DayClose" WHERE ("date" AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date=$1::date AND "status"='APPROVED' LIMIT 1`,
     [asOfDate],
   );
   return Boolean(closed.rowCount);
@@ -664,23 +770,23 @@ app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (re
   const vendorResult = await pool.query(`
     SELECT v."id",v."displayName" AS name,
       COALESCE((SELECT CASE WHEN o."direction"='TO_TAKE' THEN -o."amountPaise" ELSE o."amountPaise" END FROM "OpeningBalance" o WHERE o."vendorId"=v."id" AND o."state"='ACTIVE' LIMIT 1),0)
-      + COALESCE((SELECT SUM(r."amountPaise") FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
-      - COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0)
-      + COALESCE((SELECT SUM(CASE WHEN m."kind"='VENDOR_BILL' THEN m."amountPaise" ELSE -m."amountPaise" END) FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."state"='POSTED'),0) AS net,
+      + COALESCE((SELECT SUM(CASE WHEN r."isReversal" THEN -r."amountPaise" ELSE r."amountPaise" END) FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED'),0)
+      - COALESCE((SELECT SUM(CASE WHEN t."isReversal" THEN -t."amountPaise" ELSE t."amountPaise" END) FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED'),0)
+      + COALESCE((SELECT SUM(CASE WHEN m."isReversal" THEN -1 ELSE 1 END * CASE WHEN m."kind"='VENDOR_BILL' THEN m."amountPaise" ELSE -m."amountPaise" END) FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."state"='POSTED'),0) AS net,
       CASE WHEN
         COALESCE((SELECT CASE WHEN o."direction"='TO_TAKE' THEN -o."amountPaise" ELSE o."amountPaise" END FROM "OpeningBalance" o WHERE o."vendorId"=v."id" AND o."state"='ACTIVE' LIMIT 1),0)
-        + COALESCE((SELECT SUM(r."amountPaise") FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
-        - COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0)
-        + COALESCE((SELECT SUM(CASE WHEN m."kind"='VENDOR_BILL' THEN m."amountPaise" ELSE -m."amountPaise" END) FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."state"='POSTED'),0) < 0
+        + COALESCE((SELECT SUM(CASE WHEN r."isReversal" THEN -r."amountPaise" ELSE r."amountPaise" END) FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED'),0)
+        - COALESCE((SELECT SUM(CASE WHEN t."isReversal" THEN -t."amountPaise" ELSE t."amountPaise" END) FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED'),0)
+        + COALESCE((SELECT SUM(CASE WHEN m."isReversal" THEN -1 ELSE 1 END * CASE WHEN m."kind"='VENDOR_BILL' THEN m."amountPaise" ELSE -m."amountPaise" END) FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."state"='POSTED'),0) < 0
       THEN COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP-MIN(due."date")))/86400)::integer FROM (
         SELECT t."date" FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false
         UNION ALL SELECT m."date" FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."kind"='CASH_PAYMENT' AND m."state"='POSTED'
       ) due),0)
       WHEN
         COALESCE((SELECT CASE WHEN o."direction"='TO_TAKE' THEN -o."amountPaise" ELSE o."amountPaise" END FROM "OpeningBalance" o WHERE o."vendorId"=v."id" AND o."state"='ACTIVE' LIMIT 1),0)
-        + COALESCE((SELECT SUM(r."amountPaise") FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
-        - COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0)
-        + COALESCE((SELECT SUM(CASE WHEN m."kind"='VENDOR_BILL' THEN m."amountPaise" ELSE -m."amountPaise" END) FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."state"='POSTED'),0) > 0
+        + COALESCE((SELECT SUM(CASE WHEN r."isReversal" THEN -r."amountPaise" ELSE r."amountPaise" END) FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED'),0)
+        - COALESCE((SELECT SUM(CASE WHEN t."isReversal" THEN -t."amountPaise" ELSE t."amountPaise" END) FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED'),0)
+        + COALESCE((SELECT SUM(CASE WHEN m."isReversal" THEN -1 ELSE 1 END * CASE WHEN m."kind"='VENDOR_BILL' THEN m."amountPaise" ELSE -m."amountPaise" END) FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."state"='POSTED'),0) > 0
       THEN COALESCE((SELECT FLOOR(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP-MIN(due."date")))/86400)::integer FROM (
         SELECT r."date" FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false
         UNION ALL SELECT m."date" FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."kind"='VENDOR_BILL' AND m."state"='POSTED'
@@ -697,19 +803,20 @@ app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (re
     SELECT c."id",c."name",
       COALESCE((SELECT SUM(e."amountPaise") FILTER (WHERE e."direction"='in' AND e."reason"<>'distribution') FROM "CustodyEntry" e WHERE e."custodyId"=c."id"),0)
       - COALESCE((SELECT SUM(e."amountPaise") FILTER (WHERE e."direction"='out' AND e."reason"<>'distribution') FROM "CustodyEntry" e WHERE e."custodyId"=c."id"),0)
-      + COALESCE((SELECT SUM(d."amountPaise") FROM "CashDistribution" d WHERE d."custodyId"=c."id" AND d."acknowledged"=true),0) AS balance
+      + COALESCE((SELECT SUM(d."amountPaise") FROM "CashDistribution" d WHERE d."custodyId"=c."id" AND d."acknowledged"=true),0)
+      - COALESCE((SELECT SUM(dr."amountPaise") FROM "CashDistributionReversal" dr JOIN "CashDistribution" d ON d."id"=dr."distributionId" WHERE d."custodyId"=c."id" AND d."acknowledged"=true),0) AS balance
     FROM "CustodyAccount" c
   `);
   const custody = new Map(custodyResult.rows.map((row) => [row.name, BigInt(row.balance)]));
   const transferMonths = (await pool.query(`
-    SELECT date_trunc('month',"date") AS month, SUM("amountPaise") AS amount
-    FROM "BankTransfer" WHERE "isReversal"=false AND "state"!='REVERSED'
+    SELECT date_trunc('month',"date") AS month, SUM(CASE WHEN "isReversal" THEN -"amountPaise" ELSE "amountPaise" END) AS amount
+    FROM "BankTransfer" WHERE "state"!='REVERSED'
       AND "date" >= date_trunc('month',CURRENT_DATE) - INTERVAL '5 months'
     GROUP BY 1
   `)).rows;
   const receiptMonths = (await pool.query(`
-    SELECT date_trunc('month',"date") AS month, SUM("amountPaise") AS amount
-    FROM "CashReceipt" WHERE "isReversal"=false AND "state"!='REVERSED'
+    SELECT date_trunc('month',"date") AS month, SUM(CASE WHEN "isReversal" THEN -"amountPaise" ELSE "amountPaise" END) AS amount
+    FROM "CashReceipt" WHERE "state"!='REVERSED'
       AND "date" >= date_trunc('month',CURRENT_DATE) - INTERVAL '5 months'
     GROUP BY 1
   `)).rows;
@@ -738,21 +845,24 @@ app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (re
   });
   const recentExchanges = (await pool.query(`
     SELECT "id","date","vendorId","vendorName","type","amountPaise","state","reference" FROM (
-      SELECT t."id",t."date",v."id" AS "vendorId",v."displayName" AS "vendorName",'Transfer' AS "type",t."amountPaise",t."state"::text AS "state",t."utr" AS "reference"
+      SELECT t."id",t."date",v."id" AS "vendorId",v."displayName" AS "vendorName",CASE WHEN t."isReversal" THEN 'Transfer reversal' ELSE 'Transfer' END AS "type",t."amountPaise",t."state"::text AS "state",t."utr" AS "reference"
       FROM "BankTransfer" t JOIN "Vendor" v ON v."id"=t."vendorId"
-      WHERE t."isReversal"=false
+      WHERE t."state"!='REVERSED'
         AND ($1::date IS NULL OR t."date">=$1::date)
         AND ($2::date IS NULL OR t."date"<$2::date+INTERVAL '1 day')
       UNION ALL
-      SELECT r."id",r."date",v."id" AS "vendorId",v."displayName" AS "vendorName",'Receipt' AS "type",r."amountPaise",r."state"::text AS "state",r."receivedBy" AS "reference"
+      SELECT r."id",r."date",v."id" AS "vendorId",v."displayName" AS "vendorName",CASE WHEN r."isReversal" THEN 'Receipt reversal' ELSE 'Receipt' END AS "type",r."amountPaise",r."state"::text AS "state",r."receivedBy" AS "reference"
       FROM "CashReceipt" r JOIN "Vendor" v ON v."id"=r."vendorId"
-      WHERE r."isReversal"=false
+      WHERE r."state"!='REVERSED'
         AND ($1::date IS NULL OR r."date">=$1::date)
         AND ($2::date IS NULL OR r."date"<$2::date+INTERVAL '1 day')
     ) entries ORDER BY "date" DESC LIMIT 8
   `, dateParams)).rows.map((row) => ({ ...row, amountPaise: BigInt(row.amountPaise).toString() }));
-  const receiptTotal = BigInt((await pool.query(`SELECT COALESCE(SUM("amountPaise"),0) AS total FROM "CashReceipt" WHERE "state"!='REVERSED' AND "isReversal"=false`)).rows[0].total);
-  const distributionTotal = BigInt((await pool.query(`SELECT COALESCE(SUM("amountPaise"),0) AS total FROM "CashDistribution"`)).rows[0].total);
+  const receiptTotal = BigInt((await pool.query(`SELECT COALESCE(SUM(CASE WHEN "isReversal" THEN -"amountPaise" ELSE "amountPaise" END),0) AS total FROM "CashReceipt" WHERE "state"!='REVERSED'`)).rows[0].total);
+  const distributionTotal = BigInt((await pool.query(`
+    SELECT COALESCE((SELECT SUM("amountPaise") FROM "CashDistribution"),0)
+      - COALESCE((SELECT SUM("amountPaise") FROM "CashDistributionReversal"),0) AS total
+  `)).rows[0].total);
   const vendorsOweUs = positions.reduce((sum, item) => sum + (BigInt(item.netPaise) < 0n ? BigInt(item.netPaise) * -1n : 0n), 0n);
   const weOweVendors = positions.reduce((sum, item) => sum + (BigInt(item.netPaise) > 0n ? BigInt(item.netPaise) : 0n), 0n);
   const count = BigInt((await pool.query(`
@@ -764,7 +874,13 @@ app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (re
         AND ($1::date IS NULL OR "date">=$1::date)
         AND ($2::date IS NULL OR "date"<$2::date+INTERVAL '1 day')) AS count
   `, dateParams)).rows[0].count);
-  const undistributed = BigInt((await pool.query(`SELECT COALESCE(COUNT(*),0) AS count FROM "CashReceipt" r WHERE r."state"!='FULLY_DISTRIBUTED' AND r."state"!='REVERSED' AND r."amountPaise" > COALESCE((SELECT SUM(d."amountPaise") FROM "CashDistribution" d WHERE d."receiptId"=r."id"),0)`)).rows[0].count);
+  const undistributed = BigInt((await pool.query(`
+    SELECT COALESCE(COUNT(*),0) AS count FROM "CashReceipt" r
+    WHERE r."isReversal"=false AND r."state" NOT IN ('FULLY_DISTRIBUTED','REVERSED')
+      AND NOT EXISTS (SELECT 1 FROM "CashReceipt" reversal WHERE reversal."reversesId"=r."id" AND reversal."isReversal"=true AND reversal."state"!='REVERSED')
+      AND r."amountPaise" > COALESCE((SELECT SUM(d."amountPaise") FROM "CashDistribution" d WHERE d."receiptId"=r."id"),0)
+        - COALESCE((SELECT SUM(dr."amountPaise") FROM "CashDistributionReversal" dr JOIN "CashDistribution" d ON d."id"=dr."distributionId" WHERE d."receiptId"=r."id"),0)
+  `)).rows[0].count);
   const openApprovals = BigInt((await pool.query(`SELECT COALESCE(COUNT(*),0) AS count FROM "Reversal" WHERE "state"='REQUESTED'`)).rows[0].count);
   const disputed = BigInt((await pool.query(`SELECT COALESCE(COUNT(*),0) AS count FROM "Vendor" WHERE "status"='DISPUTED'`)).rows[0].count);
   const missingProofs = BigInt((await pool.query(`SELECT COUNT(*) AS count FROM "BankTransfer" WHERE "isReversal"=false AND "state"!='REVERSED' AND "amountPaise">1000000 AND "proofUrl" IS NULL`)).rows[0].count);
@@ -881,9 +997,9 @@ app.get("/vendors", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) =>
     CROSS JOIN LATERAL (
       SELECT
         COALESCE((SELECT CASE WHEN o."direction"='TO_TAKE' THEN -o."amountPaise" ELSE o."amountPaise" END FROM "OpeningBalance" o WHERE o."vendorId"=v."id" AND o."state"='ACTIVE' LIMIT 1),0)
-        + COALESCE((SELECT SUM(r."amountPaise") FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED' AND r."isReversal"=false),0)
-        - COALESCE((SELECT SUM(t."amountPaise") FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED' AND t."isReversal"=false),0)
-        + COALESCE((SELECT SUM(CASE WHEN m."kind"='VENDOR_BILL' THEN m."amountPaise" ELSE -m."amountPaise" END) FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."state"='POSTED'),0) AS net
+        + COALESCE((SELECT SUM(CASE WHEN r."isReversal" THEN -r."amountPaise" ELSE r."amountPaise" END) FROM "CashReceipt" r WHERE r."vendorId"=v."id" AND r."state"!='REVERSED'),0)
+        - COALESCE((SELECT SUM(CASE WHEN t."isReversal" THEN -t."amountPaise" ELSE t."amountPaise" END) FROM "BankTransfer" t WHERE t."vendorId"=v."id" AND t."state"!='REVERSED'),0)
+        + COALESCE((SELECT SUM(CASE WHEN m."isReversal" THEN -1 ELSE 1 END * CASE WHEN m."kind"='VENDOR_BILL' THEN m."amountPaise" ELSE -m."amountPaise" END) FROM "VendorLedgerEntry" m WHERE m."vendorId"=v."id" AND m."state"='POSTED'),0) AS net
     ) balance
     WHERE $1='' OR v."displayName" ILIKE '%'||$1||'%' OR v."phone" ILIKE '%'||$1||'%'
     ORDER BY v."displayName"
@@ -1067,14 +1183,14 @@ async function openingPreview(poolOrClient: pg.Pool | pg.PoolClient, vendorId: s
   )).rows[0];
   const totals = (await poolOrClient.query(
     `SELECT
-      COALESCE((SELECT SUM("amountPaise") FROM "BankTransfer" WHERE "vendorId"=$1 AND "isReversal"=false AND "state"!='REVERSED'),0) AS transfers,
-      COALESCE((SELECT SUM("amountPaise") FROM "CashReceipt" WHERE "vendorId"=$1 AND "isReversal"=false AND "state"!='REVERSED'),0) AS receipts,
-      COALESCE((SELECT SUM(CASE WHEN "kind"='CASH_PAYMENT' THEN "amountPaise" ELSE 0 END) FROM "VendorLedgerEntry" WHERE "vendorId"=$1 AND "state"='POSTED'),0) AS "cashPayments",
-      COALESCE((SELECT SUM(CASE WHEN "kind"='VENDOR_BILL' THEN "amountPaise" ELSE 0 END) FROM "VendorLedgerEntry" WHERE "vendorId"=$1 AND "state"='POSTED'),0) AS "vendorBills",
-      (SELECT COUNT(*) FROM "BankTransfer" WHERE "vendorId"=$1 AND "isReversal"=false AND "state"!='REVERSED' AND "date"::date<$2::date)
-      + (SELECT COUNT(*) FROM "CashReceipt" WHERE "vendorId"=$1 AND "isReversal"=false AND "state"!='REVERSED' AND "date"::date<$2::date)
+      COALESCE((SELECT SUM(CASE WHEN "isReversal" THEN -"amountPaise" ELSE "amountPaise" END) FROM "BankTransfer" WHERE "vendorId"=$1 AND "state"!='REVERSED'),0) AS transfers,
+      COALESCE((SELECT SUM(CASE WHEN "isReversal" THEN -"amountPaise" ELSE "amountPaise" END) FROM "CashReceipt" WHERE "vendorId"=$1 AND "state"!='REVERSED'),0) AS receipts,
+      COALESCE((SELECT SUM(CASE WHEN "isReversal" THEN -1 ELSE 1 END * CASE WHEN "kind"='CASH_PAYMENT' THEN "amountPaise" ELSE 0 END) FROM "VendorLedgerEntry" WHERE "vendorId"=$1 AND "state"='POSTED'),0) AS "cashPayments",
+      COALESCE((SELECT SUM(CASE WHEN "isReversal" THEN -1 ELSE 1 END * CASE WHEN "kind"='VENDOR_BILL' THEN "amountPaise" ELSE 0 END) FROM "VendorLedgerEntry" WHERE "vendorId"=$1 AND "state"='POSTED'),0) AS "vendorBills",
+      (SELECT COUNT(*) FROM "BankTransfer" WHERE "vendorId"=$1 AND "state"!='REVERSED' AND ("date" AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date<$2::date)
+      + (SELECT COUNT(*) FROM "CashReceipt" WHERE "vendorId"=$1 AND "state"!='REVERSED' AND ("date" AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date<$2::date)
       + (SELECT COUNT(*) FROM "VendorLedgerEntry" WHERE "vendorId"=$1 AND "state"='POSTED' AND "date"::date<$2::date) AS "priorEntryCount"`,
-    [vendorId, asOfDate ?? (opening ? new Date(opening.asOfDate).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10))],
+    [vendorId, asOfDate ?? (opening ? businessDateFrom(opening.asOfDate) : businessDateNow())],
   )).rows[0];
   const signed = opening ? openingSignedPaise(opening.direction, BigInt(opening.amountPaise)) : 0n;
   const current = signed + BigInt(totals.receipts) + BigInt(totals.vendorBills) - BigInt(totals.transfers) - BigInt(totals.cashPayments);
@@ -1082,7 +1198,7 @@ async function openingPreview(poolOrClient: pg.Pool | pg.PoolClient, vendorId: s
     active: opening ? {
       ...opening,
       amountPaise: BigInt(opening.amountPaise).toString(),
-      asOfDate: new Date(opening.asOfDate).toISOString().slice(0, 10),
+      asOfDate: businessDateFrom(opening.asOfDate),
     } : null,
     transfersSentPaise: BigInt(totals.transfers).toString(),
     cashReceivedPaise: BigInt(totals.receipts).toString(),
@@ -1108,12 +1224,13 @@ app.post("/vendors/:id/opening-balance", requireRole("OWNER", "ACCOUNTS"), async
     idempotencyKey: z.string().uuid(),
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
-  if (parsed.data.asOfDate > new Date().toISOString().slice(0, 10)) return res.status(400).json({ error: "Opening balance cannot be future dated" });
+  if (parsed.data.asOfDate > businessDateNow()) return res.status(400).json({ error: "Opening balance cannot be future dated" });
   const client = await pool.connect();
   try {
     const idem = await client.query(`SELECT * FROM "OpeningBalance" WHERE "idempotencyKey"=$1`, [parsed.data.idempotencyKey]);
     if (idem.rowCount) { client.release(); return res.status(200).json({ id: idem.rows[0].id, idempotent: true }); }
     await client.query("BEGIN");
+    await assertDayOpen(client, parsed.data.amountPaise === 0 ? businessDateNow() : parsed.data.asOfDate);
     const vendorId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
     const old = (await client.query(`SELECT * FROM "OpeningBalance" WHERE "vendorId"=$1 AND "state"='ACTIVE' LIMIT 1`, [vendorId])).rows[0];
     if (parsed.data.amountPaise === 0) {
@@ -1151,7 +1268,7 @@ app.post("/vendors/:id/opening-balance", requireRole("OWNER", "ACCOUNTS"), async
     res.status(pending ? 202 : 200).json({ id: openingId, state: pending ? "PENDING_APPROVAL" : "ACTIVE" });
   } catch (error: any) {
     await client.query("ROLLBACK");
-    res.status(400).json({ error: error.message });
+    res.status(isMoneyConflict(error) ? 409 : 400).json({ error: error.message });
   } finally {
     client.release();
   }
@@ -1169,6 +1286,7 @@ app.post("/opening-balances/:id/reverse", requireRole("OWNER", "ACCOUNTS"), asyn
        FROM "OpeningBalance" WHERE "id"=$1 FOR UPDATE`,
       [openingId],
     );
+    await assertDayOpen(client, businessDateNow());
     if (!current.rowCount || current.rows[0].state === "REVERSED") {
       await client.query("ROLLBACK");
       return res.status(404).json({ error: "Opening balance not found or already reversed" });
@@ -1193,7 +1311,7 @@ app.post("/opening-balances/:id/reverse", requireRole("OWNER", "ACCOUNTS"), asyn
     res.json({ id: openingId, state: "REVERSED" });
   } catch (error) {
     await client.query("ROLLBACK");
-    throw error;
+    res.status(isMoneyConflict(error) ? 409 : 400).json({ error: error instanceof Error ? error.message : "Unable to reverse opening balance" });
   } finally {
     client.release();
   }
@@ -1206,6 +1324,15 @@ app.post("/opening-balances/:id/approve", requireRole("OWNER"), async (req, res)
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    const pending = await client.query(
+      `SELECT "asOfDate" FROM "OpeningBalance" WHERE "id"=$1 AND "state"='PENDING_APPROVAL' FOR UPDATE`,
+      [openingId],
+    );
+    if (!pending.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Pending opening balance not found" });
+    }
+    await assertDayOpen(client, businessDateFrom(pending.rows[0].asOfDate));
     const result = await client.query(`UPDATE "OpeningBalance" SET "state"='ACTIVE',"approvedById"=$2 WHERE "id"=$1 AND "state"='PENDING_APPROVAL' RETURNING "state","amountPaise","direction","asOfDate","vendorId","custodyId","approvedById"`, [openingId, req.user?.id]);
     if (!result.rowCount) {
       await client.query("ROLLBACK");
@@ -1226,7 +1353,7 @@ app.post("/opening-balances/:id/approve", requireRole("OWNER"), async (req, res)
     res.json({ id: openingId, state: "ACTIVE" });
   } catch (error) {
     await client.query("ROLLBACK");
-    throw error;
+    res.status(isMoneyConflict(error) ? 409 : 400).json({ error: error instanceof Error ? error.message : "Unable to approve opening balance" });
   } finally {
     client.release();
   }
@@ -1246,7 +1373,7 @@ app.get("/vendors/:id/ledger", requireRole("OWNER", "CEO", "ACCOUNTS"), async (r
   if (!vendor) return res.status(404).json({ error: "Vendor not found" });
   const transfers = await pool.query(`SELECT "id","date","amountPaise","utr","purpose","state","isReversal","reversesId","createdAt" FROM "BankTransfer" WHERE "vendorId"=$1 ORDER BY "date","createdAt"`, [req.params.id]);
   const receipts = await pool.query(`SELECT "id","date","amountPaise","receivedBy","purpose","state","isReversal","reversesId","createdAt" FROM "CashReceipt" WHERE "vendorId"=$1 ORDER BY "date","createdAt"`, [req.params.id]);
-  const manualEntries = await pool.query(`SELECT "id","date","amountPaise","kind","state","reference","note","reversesId","createdAt" FROM "VendorLedgerEntry" WHERE "vendorId"=$1 ORDER BY "date","createdAt"`, [req.params.id]);
+  const manualEntries = await pool.query(`SELECT "id","date","amountPaise","kind","state","isReversal","reference","note","reversesId","createdAt" FROM "VendorLedgerEntry" WHERE "vendorId"=$1 ORDER BY "date","createdAt"`, [req.params.id]);
   const lines = [
     ...transfers.rows.map((row: any) => ({ ...row, amountPaise: BigInt(row.amountPaise).toString(), type: "TRANSFER" })),
     ...receipts.rows.map((row: any) => ({ ...row, amountPaise: BigInt(row.amountPaise).toString(), type: "RECEIPT" })),
@@ -1270,13 +1397,15 @@ app.get("/vendors/:id/ledger", requireRole("OWNER", "CEO", "ACCOUNTS"), async (r
   const ledger = lines.map((line) => {
     if (!line.isReversal && line.state !== "REVERSED") {
       running += line.type === "TRANSFER" || line.type === "CASH_PAYMENT" ? -BigInt(line.amountPaise) : BigInt(line.amountPaise);
+    } else if (line.isReversal && line.state !== "REVERSED") {
+      running += line.type === "TRANSFER" || line.type === "CASH_PAYMENT" ? BigInt(line.amountPaise) : -BigInt(line.amountPaise);
     }
     return { ...line, runningPaise: running.toString(), statusText: describeVendorBalance(running) };
   });
   const allLines = [...openingLine, ...ledger];
   const sumActive = (type: string) => lines
-    .filter((line) => line.type === type && line.state !== "REVERSED" && !line.isReversal)
-    .reduce((sum, line) => sum + BigInt(line.amountPaise), 0n);
+    .filter((line) => line.type === type && line.state !== "REVERSED")
+    .reduce((sum, line) => sum + BigInt(line.amountPaise) * (line.isReversal ? -1n : 1n), 0n);
   res.json({
     vendor: { ...vendor, statusText: describeVendorBalance(running) },
     lines: allLines,
@@ -1291,17 +1420,26 @@ app.get("/vendors/:id/ledger", requireRole("OWNER", "CEO", "ACCOUNTS"), async (r
   });
 });
 
-const transferSchema = z.object({ vendorId: z.string(), date: z.string(), amountPaise: z.number().int().positive(), utr: z.string().min(6), bankAccountId: z.string().min(1).optional(), purpose: z.string().min(1), invoiceNo: z.string().optional(), idempotencyKey: z.string().uuid() });
+const transferSchema = z.object({ vendorId: z.string(), date: z.string().refine(isValidDateInput, "Invalid date"), amountPaise: z.number().int().positive(), utr: z.string().trim().min(6), bankAccountId: z.string().min(1).optional(), purpose: z.string().min(1), invoiceNo: z.string().optional(), idempotencyKey: z.string().uuid() });
 app.post("/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   const parsed = transferSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    const duplicate = parsed.data.bankAccountId
-      ? await client.query(`SELECT "id" FROM "BankTransfer" WHERE "bankAccountId"=$1 AND "utr"=$2`, [parsed.data.bankAccountId, parsed.data.utr])
-      : { rowCount: 0 };
-    if (duplicate.rowCount) throw new Error("Duplicate UTR for this bank account");
+    const previous = await client.query(`SELECT "id" FROM "BankTransfer" WHERE "idempotencyKey"=$1`, [parsed.data.idempotencyKey]);
+    if (previous.rowCount) {
+      await client.query("COMMIT");
+      return res.status(200).json({ id: previous.rows[0].id, idempotent: true });
+    }
+    await assertDayOpen(client, parsed.data.date);
+    const duplicate = await client.query(`
+      SELECT "id" FROM "BankTransfer"
+      WHERE upper(regexp_replace(btrim("utr"), '[[:space:]]+', '', 'g'))=$1
+        AND "isReversal"=false
+      LIMIT 1
+    `, [normalizeUtr(parsed.data.utr)]);
+    if (duplicate.rowCount) throw new MoneyConflictError("Duplicate UTR");
     const vendor = await client.query(`
       SELECT v."status",account."id" AS "vendorBankAccountId"
       FROM "Vendor" v
@@ -1327,7 +1465,7 @@ app.post("/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
     res.status(201).json({ id });
   } catch (error: any) {
     await client.query("ROLLBACK");
-    res.status(error.message.includes("Duplicate") ? 409 : 400).json({ error: error.message });
+    res.status(isMoneyConflict(error) || error.code === "23505" ? 409 : 400).json({ error: error.message });
   } finally { client.release(); }
 });
 
@@ -1358,8 +1496,15 @@ app.post("/receipts", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    const previous = await client.query(`SELECT "id" FROM "CashReceipt" WHERE "idempotencyKey"=$1`, [parsed.data.idempotencyKey]);
+    if (previous.rowCount) {
+      await client.query("COMMIT");
+      return res.status(200).json({ id: previous.rows[0].id, idempotent: true });
+    }
+    await assertDayOpen(client, parsed.data.date);
     const custodyIds = parsed.data.distributions?.map((distribution) => distribution.custodyId) ?? [];
     if (custodyIds.length) {
+      await lockCustodyAccounts(client, custodyIds);
       const custodyAccounts = await client.query(
         `SELECT "id" FROM "CustodyAccount" WHERE "id"=ANY($1::text[]) AND "active"=true`,
         [custodyIds],
@@ -1382,7 +1527,7 @@ app.post("/receipts", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
     res.status(201).json({ id });
   } catch (error: any) {
     await client.query("ROLLBACK");
-    res.status(400).json({ error: error.message });
+    res.status(isMoneyConflict(error) ? 409 : 400).json({ error: error.message });
   } finally { client.release(); }
 });
 
@@ -1402,7 +1547,7 @@ app.post("/vendor-entries", requireRole("OWNER", "ACCOUNTS"), async (req, res) =
   const parsed = vendorEntrySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const data = parsed.data;
-  if (data.kind === "CASH_PAYMENT" && data.date > new Date().toISOString().slice(0, 10)) {
+  if (data.kind === "CASH_PAYMENT" && data.date > businessDateNow()) {
     return res.status(400).json({ error: "Cash payments cannot be future dated" });
   }
   const client = await pool.connect();
@@ -1416,30 +1561,21 @@ app.post("/vendor-entries", requireRole("OWNER", "ACCOUNTS"), async (req, res) =
       await client.query("COMMIT");
       return res.status(200).json({ id: previous.rows[0].id, replayed: true });
     }
+    await assertDayOpen(client, data.date);
     const vendor = await client.query(`SELECT "status","displayName" FROM "Vendor" WHERE "id"=$1`, [data.vendorId]);
     if (!vendor.rowCount) throw new Error("Vendor not found");
     if (data.kind === "CASH_PAYMENT") {
       if (["DISPUTED", "BLOCKED"].includes(vendor.rows[0].status)) throw new Error("Vendor is disputed or blocked");
       if (vendor.rows[0].status === "NEEDS_REVIEW") throw new Error("Vendor must be reviewed before payments");
-      await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`custody-account:${data.custodyId}`]);
+      const custodyId = data.custodyId;
+      if (!custodyId) throw new Error("Select a cash account for cash payments");
+      await lockCustodyAccounts(client, [custodyId]);
       const custody = await client.query(
         `SELECT "id" FROM "CustodyAccount" WHERE "id"=$1 AND "active"=true`,
-        [data.custodyId],
+        [custodyId],
       );
       if (!custody.rowCount) throw new Error("Cash account not found or inactive");
-      const closed = await client.query(
-        `SELECT 1 FROM "DayClose" WHERE "date"::date=$1::date AND "status"='APPROVED' LIMIT 1`,
-        [data.date],
-      );
-      if (closed.rowCount) throw new Error("Cannot record a cash payment on a closed day");
-      const source = (await client.query(`
-        SELECT
-          COALESCE((SELECT SUM(CASE WHEN "direction"='in' THEN "amountPaise" ELSE -"amountPaise" END)
-            FROM "CustodyEntry" WHERE "custodyId"=$1 AND "reason"<>'distribution' AND "date"::date<=$2::date),0)
-          + COALESCE((SELECT SUM("amountPaise") FROM "CashDistribution"
-            WHERE "custodyId"=$1 AND "acknowledged"=true AND "date"::date<=$2::date),0) AS balance
-      `, [data.custodyId, data.date])).rows[0].balance;
-      if (BigInt(source) < BigInt(data.amountPaise)) throw new Error("Cash payment exceeds source custody balance");
+      await assertCustodyBalanceAfterOutflow(client, custodyId, data.date, BigInt(data.amountPaise));
     }
     const id = `vendor-entry-${randomUUID()}`;
     await client.query(`
@@ -1471,7 +1607,7 @@ app.post("/vendor-entries", requireRole("OWNER", "ACCOUNTS"), async (req, res) =
   } catch (error) {
     await client.query("ROLLBACK");
     const message = error instanceof Error ? error.message : "Unable to save vendor entry";
-    return res.status(message.includes("duplicate") ? 409 : 400).json({ error: message });
+    return res.status(isMoneyConflict(error) || message.toLowerCase().includes("duplicate") ? 409 : 400).json({ error: message });
   } finally {
     client.release();
   }
@@ -1503,6 +1639,7 @@ app.post("/cash-pool/split", requireRole("OWNER", "ACCOUNTS"), async (req, res) 
       await client.query("COMMIT");
       return res.status(200).json({ replayed: true });
     }
+    await assertDayOpen(client, data.date);
     const custodyIds = data.allocations.map((row) => row.custodyId);
     const custody = await client.query(
       `SELECT "id" FROM "CustodyAccount" WHERE "id"=ANY($1::text[]) AND "active"=true`,
@@ -1511,11 +1648,19 @@ app.post("/cash-pool/split", requireRole("OWNER", "ACCOUNTS"), async (req, res) 
     if (custody.rowCount !== custodyIds.length) throw new Error("A cash account was not found or is inactive");
     const receipts = await client.query(`
       SELECT r."id",r."amountPaise",r."date",
-        r."amountPaise"-COALESCE((SELECT SUM(d."amountPaise") FROM "CashDistribution" d WHERE d."receiptId"=r."id"),0) AS remaining
+        r."amountPaise"
+          - COALESCE((SELECT SUM(d."amountPaise") FROM "CashDistribution" d WHERE d."receiptId"=r."id"),0)
+          + COALESCE((SELECT SUM(dr."amountPaise") FROM "CashDistributionReversal" dr
+            JOIN "CashDistribution" d ON d."id"=dr."distributionId" WHERE d."receiptId"=r."id"),0) AS remaining
       FROM "CashReceipt" r
       WHERE r."state"!='REVERSED' AND r."amountPaise">COALESCE(
         (SELECT SUM(d."amountPaise") FROM "CashDistribution" d WHERE d."receiptId"=r."id"),0
-      )
+      ) - COALESCE((SELECT SUM(dr."amountPaise") FROM "CashDistributionReversal" dr
+        JOIN "CashDistribution" d ON d."id"=dr."distributionId" WHERE d."receiptId"=r."id"),0)
+        AND NOT EXISTS (
+          SELECT 1 FROM "CashReceipt" reversal
+          WHERE reversal."reversesId"=r."id" AND reversal."isReversal"=true AND reversal."state"!='REVERSED'
+        )
       ORDER BY r."date",r."createdAt"
       FOR UPDATE
     `);
@@ -1554,6 +1699,8 @@ app.post("/cash-pool/split", requireRole("OWNER", "ACCOUNTS"), async (req, res) 
     await client.query(`
       UPDATE "CashReceipt" r SET "state"=CASE
         WHEN r."amountPaise"<=COALESCE((SELECT SUM(d."amountPaise") FROM "CashDistribution" d WHERE d."receiptId"=r."id"),0)
+          - COALESCE((SELECT SUM(dr."amountPaise") FROM "CashDistributionReversal" dr
+            JOIN "CashDistribution" d ON d."id"=dr."distributionId" WHERE d."receiptId"=r."id"),0)
         THEN 'FULLY_DISTRIBUTED'::"CashReceiptStatus" ELSE 'PARTLY_DISTRIBUTED'::"CashReceiptStatus" END
       WHERE r."id" IN (SELECT DISTINCT "receiptId" FROM "CashDistribution" WHERE "idempotencyKey" LIKE $1)
     `, [`${data.idempotencyKey}:%`]);
@@ -1569,7 +1716,7 @@ app.post("/cash-pool/split", requireRole("OWNER", "ACCOUNTS"), async (req, res) 
   } catch (error) {
     await client.query("ROLLBACK");
     const message = error instanceof Error ? error.message : "Unable to split unallocated cash";
-    return res.status(400).json({ error: message });
+    return res.status(isMoneyConflict(error) ? 409 : 400).json({ error: message });
   } finally {
     client.release();
   }
@@ -1617,13 +1764,27 @@ app.post("/exchanges", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    const duplicate = data.bankAccountId
-      ? await client.query(
-        `SELECT "id" FROM "BankTransfer" WHERE "bankAccountId"=$1 AND "utr"=$2`,
-        [data.bankAccountId, data.utr],
-      )
-      : { rowCount: 0 };
-    if (duplicate.rowCount) throw new Error("Duplicate UTR for this bank account");
+    const previous = await client.query(`
+      SELECT t."id" AS "transferId",e."id" AS "exchangeId",r."id" AS "receiptId"
+      FROM "BankTransfer" t
+      LEFT JOIN "Exchange" e ON t."id"=ANY(e."transferIds")
+      LEFT JOIN "CashReceipt" r ON r."idempotencyKey"=$2
+      WHERE t."idempotencyKey"=$1
+      LIMIT 1
+    `, [data.idempotencyKey, data.receipt?.idempotencyKey ?? null]);
+    if (previous.rowCount) {
+      await client.query("COMMIT");
+      return res.status(200).json({ ...previous.rows[0], id: previous.rows[0].exchangeId, idempotent: true });
+    }
+    await assertDayOpen(client, data.date);
+    if (data.receipt) await assertDayOpen(client, data.receipt.date ?? data.date);
+    const duplicate = await client.query(`
+      SELECT "id" FROM "BankTransfer"
+      WHERE upper(regexp_replace(btrim("utr"), '[[:space:]]+', '', 'g'))=$1
+        AND "isReversal"=false
+      LIMIT 1
+    `, [normalizeUtr(data.utr)]);
+    if (duplicate.rowCount) throw new MoneyConflictError("Duplicate UTR");
 
     const vendor = await client.query(`
       SELECT v."status",account."id" AS "vendorBankAccountId"
@@ -1653,6 +1814,7 @@ app.post("/exchanges", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
     const receiptId = data.receipt ? `receipt-${randomUUID()}` : null;
     if (data.receipt) {
       const custodyIds = data.receipt.distributions.map((item) => item.custodyId);
+      await lockCustodyAccounts(client, custodyIds);
       const custodyAccounts = await client.query(
         `SELECT "id" FROM "CustodyAccount" WHERE "id"=ANY($1::text[]) AND "active"=true`,
         [custodyIds],
@@ -1729,7 +1891,7 @@ app.post("/exchanges", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   } catch (error) {
     await client.query("ROLLBACK");
     const message = error instanceof Error ? error.message : "Unable to save exchange";
-    res.status(message.includes("Duplicate") ? 409 : 400).json({ error: message });
+    res.status(isMoneyConflict(error) || (error as { code?: string }).code === "23505" ? 409 : 400).json({ error: message });
   } finally {
     client.release();
   }
@@ -1742,6 +1904,20 @@ app.post("/distributions/:id/acknowledge", requireRole("OWNER", "ACCOUNTS"), asy
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    const distribution = await client.query(
+      `SELECT "id","date","custodyId","acknowledged" FROM "CashDistribution" WHERE "id"=$1 FOR UPDATE`,
+      [entryId],
+    );
+    if (!distribution.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Distribution not found" });
+    }
+    if (distribution.rows[0].acknowledged) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Distribution has already been acknowledged" });
+    }
+    await assertDayOpen(client, businessDateNow());
+    await lockCustodyAccounts(client, [distribution.rows[0].custodyId]);
     const result = await client.query(`
       UPDATE "CashDistribution"
       SET "acknowledged"=true,"acknowledgement"=$1,"state"='ACKNOWLEDGED',"updatedAt"=CURRENT_TIMESTAMP
@@ -1778,6 +1954,7 @@ app.post("/distributions/:id/acknowledge", requireRole("OWNER", "ACCOUNTS"), asy
     res.json({ acknowledged: true, id: entryId });
   } catch (error) {
     await client.query("ROLLBACK");
+    if (isMoneyConflict(error)) return res.status(409).json({ error: error.message });
     console.error(error);
     res.status(500).json({ error: "Unable to acknowledge distribution" });
   } finally {
@@ -1785,50 +1962,340 @@ app.post("/distributions/:id/acknowledge", requireRole("OWNER", "ACCOUNTS"), asy
   }
 });
 
-app.post("/entries/:id/reverse", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
-  const parsed = z.object({ entity: z.enum(["BankTransfer", "CashReceipt"]), reason: z.string().min(20), idempotencyKey: z.string().uuid() }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
-  const entryId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-  const table = parsed.data.entity === "BankTransfer" ? "BankTransfer" : "CashReceipt";
-  if (req.user?.role === "ACCOUNTS") {
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-      await client.query(`INSERT INTO "Reversal" ("id","requesterId","reason","state","entityType","entityId","createdAt","updatedAt") VALUES ($1,$2,$3,'REQUESTED',$4,$5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`reversal-${randomUUID()}`, req.user.id, parsed.data.reason, table, entryId]);
-      await audit(req.user.id, "REQUEST_REVERSAL", table, entryId, null, { reason: parsed.data.reason }, req.ip, client);
-      await client.query("COMMIT");
-    } catch (error) {
-      await client.query("ROLLBACK");
-      throw error;
-    } finally {
-      client.release();
-    }
-    return res.status(202).json({ state: "REQUESTED" });
+const reversalEntitySchema = z.enum([
+  "BankTransfer",
+  "CashReceipt",
+  "VendorLedgerEntry",
+  "CustodyMovement",
+  "CashDistribution",
+]);
+
+async function loadReversalSource(client: pg.PoolClient, entity: z.infer<typeof reversalEntitySchema>, entityId: string) {
+  if (entity === "BankTransfer" || entity === "CashReceipt" || entity === "VendorLedgerEntry" || entity === "CashDistribution") {
+    const table = entity;
+    return client.query(`SELECT * FROM "${table}" WHERE "id"=$1 FOR UPDATE`, [entityId]);
   }
+  return client.query(`
+    SELECT * FROM "CustodyEntry"
+    WHERE "reason"<>'distribution' AND ("id"=$1 OR "linkedRecord"=$1)
+    ORDER BY "date","createdAt","id"
+    FOR UPDATE
+  `, [entityId]);
+}
+
+async function dependentCashEntries(
+  client: pg.PoolClient,
+  custodyIds: string[],
+  effectiveDate: string,
+  createdAt: Date,
+  excludedReference: string,
+) {
+  if (!custodyIds.length) return [];
+  const result = await client.query(`
+    SELECT entries."id" FROM (
+      SELECT e."id",e."custodyId",("date" AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date AS "effectiveDate",e."createdAt"
+      FROM "CustodyEntry" e
+      WHERE e."custodyId"=ANY($1::text[]) AND e."reason"<>'distribution'
+        AND e."linkedRecord" IS DISTINCT FROM $3
+      UNION ALL
+      SELECT d."id",d."custodyId",("date" AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date,d."createdAt"
+      FROM "CashDistribution" d
+      WHERE d."custodyId"=ANY($1::text[]) AND d."acknowledged"=true
+    ) entries
+    WHERE entries."effectiveDate">$2::date
+      OR (entries."effectiveDate"=$2::date AND entries."createdAt">$4)
+    ORDER BY entries."effectiveDate",entries."createdAt",entries."id"
+  `, [custodyIds, effectiveDate, excludedReference, createdAt]);
+  return result.rows;
+}
+
+app.post("/entries/:id/reverse", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
+  const parsed = z.object({
+    entity: reversalEntitySchema,
+    reason: z.string().trim().min(20),
+    idempotencyKey: z.string().uuid(),
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  const entityId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    const original = (await client.query(`SELECT * FROM "${table}" WHERE "id"=$1`, [entryId])).rows[0];
-    if (!original) throw new Error("Original entry not found");
-    if (original.isReversal || original.state === "REVERSED") throw new Error("Entry is already reversed");
-    const offsetId = `${table === "BankTransfer" ? "transfer" : "receipt"}-reverse-${randomUUID()}`;
-    if (table === "BankTransfer") {
-      await client.query(`INSERT INTO "BankTransfer" ("id","vendorId","vendorBankAccountId","bankAccountId","userId","date","amountPaise","utr","purpose","remarks","state","isReversal","reversesId","idempotencyKey","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'Reversal',$9,'REVERSED',true,$10,$11,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
-        [offsetId, original.vendorId, original.vendorBankAccountId, original.bankAccountId, req.user?.id ?? "seed-owner", original.date, original.amountPaise, `REV-${original.utr}`, parsed.data.reason, entryId, parsed.data.idempotencyKey]);
-    } else {
-      await client.query(`INSERT INTO "CashReceipt" ("id","vendorId","userId","date","amountPaise","receivedBy","purpose","remarks","state","isReversal","reversesId","idempotencyKey","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,'Reversal',$7,'REVERSED',true,$8,$9,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
-        [offsetId, original.vendorId, req.user?.id ?? "seed-owner", original.date, original.amountPaise, original.receivedBy, parsed.data.reason, entryId, parsed.data.idempotencyKey]);
+    const previous = await client.query(
+      `SELECT "id","state" FROM "Reversal" WHERE "idempotencyKey"=$1`,
+      [parsed.data.idempotencyKey],
+    );
+    if (previous.rowCount) {
+      await client.query("COMMIT");
+      return res.status(202).json({ id: previous.rows[0].id, state: previous.rows[0].state, replayed: true });
     }
-    await client.query(`UPDATE "${table}" SET "state"='REVERSED',"updatedAt"=CURRENT_TIMESTAMP WHERE "id"=$1`, [entryId]);
-    await client.query(`INSERT INTO "Reversal" ("id","requesterId","reason","state","entityType","entityId","createdAt","updatedAt") VALUES ($1,$2,$3,'APPROVED',$4,$5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`reversal-${randomUUID()}`, req.user?.id ?? "seed-owner", parsed.data.reason, table, entryId]);
-    const before = { state: original.state, amountPaise: String(original.amountPaise), date: original.date, vendorId: original.vendorId };
-    await audit(req.user?.id, "REVERSE_ENTRY", table, entryId, before, { state: "REVERSED", offsetId, reason: parsed.data.reason }, req.ip, client);
+    const priorDecision = await client.query(`
+      SELECT "id","state" FROM "Reversal"
+      WHERE "entityType"=$1 AND "entityId"=$2
+      ORDER BY "createdAt" DESC LIMIT 1
+      FOR UPDATE
+    `, [parsed.data.entity, entityId]);
+    if (priorDecision.rows[0]?.state === "APPROVED") {
+      throw new MoneyConflictError("Entry has already been reversed");
+    }
+    if (priorDecision.rows[0]?.state === "REQUESTED") {
+      throw new MoneyConflictError("A reversal request is already pending");
+    }
+    const source = await loadReversalSource(client, parsed.data.entity, entityId);
+    if (!source.rowCount) throw new Error("Original entry not found");
+    const original = source.rows[0];
+    if (original.isReversal || original.state === "REVERSED" || original.reason === "reversal") {
+      throw new MoneyConflictError("Entry is already reversed");
+    }
+    if (parsed.data.entity === "CashDistribution") {
+      const reversed = await client.query(
+        `SELECT 1 FROM "CashDistributionReversal" WHERE "distributionId"=$1`,
+        [entityId],
+      );
+      if (reversed.rowCount) throw new MoneyConflictError("Distribution has already been reversed");
+    }
+    const id = `reversal-${randomUUID()}`;
+    await client.query(`
+      INSERT INTO "Reversal" (
+        "id","requesterId","reason","state","entityType","entityId","idempotencyKey","createdAt","updatedAt"
+      ) VALUES ($1,$2,$3,'REQUESTED',$4,$5,$6,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+    `, [id, req.user?.id, parsed.data.reason, parsed.data.entity, entityId, parsed.data.idempotencyKey]);
+    await audit(req.user?.id, "REQUEST_REVERSAL", parsed.data.entity, entityId, null, {
+      reversalId: id,
+      reason: parsed.data.reason,
+    }, req.ip, client);
     await client.query("COMMIT");
-    res.status(201).json({ originalId: entryId, offsetId, state: "REVERSED" });
-  } catch (error: any) {
+    return res.status(202).json({ id, state: "REQUESTED" });
+  } catch (error) {
     await client.query("ROLLBACK");
-    res.status(400).json({ error: error.message });
-  } finally { client.release(); }
+    const message = error instanceof Error ? error.message : "Unable to request reversal";
+    return res.status(isMoneyConflict(error) || (error as { code?: string }).code === "23505" ? 409 : 400)
+      .json({ error: message });
+  } finally {
+    client.release();
+  }
+});
+
+app.get("/approvals/reversals", requireRole("OWNER"), async (_req, res) => {
+  const result = await pool.query(`
+    SELECT r."id",r."entityType",r."entityId",r."reason",r."createdAt",
+      u."name" AS "requesterName",u."email" AS "requesterEmail"
+    FROM "Reversal" r
+    JOIN "User" u ON u."id"=r."requesterId"
+    WHERE r."state"='REQUESTED'
+    ORDER BY r."createdAt","id"
+  `);
+  res.json({ items: result.rows });
+});
+
+app.post("/reversals/:id/reject", requireRole("OWNER"), async (req, res) => {
+  const parsed = z.object({ reason: z.string().trim().min(10).max(500) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  const reversalId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query(`
+      UPDATE "Reversal"
+      SET "state"='REJECTED',"reviewedById"=$2,"reviewedAt"=CURRENT_TIMESTAMP,
+        "resolutionNote"=$3,"updatedAt"=CURRENT_TIMESTAMP
+      WHERE "id"=$1 AND "state"='REQUESTED'
+      RETURNING "entityType","entityId","reason"
+    `, [reversalId, req.user?.id, parsed.data.reason]);
+    if (!result.rowCount) throw new MoneyConflictError("Pending reversal request not found");
+    await audit(req.user?.id, "REJECT_REVERSAL", result.rows[0].entityType, result.rows[0].entityId, {
+      state: "REQUESTED",
+      reason: result.rows[0].reason,
+    }, { state: "REJECTED", reason: parsed.data.reason }, req.ip, client);
+    await client.query("COMMIT");
+    return res.json({ id: reversalId, state: "REJECTED" });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    return res.status(isMoneyConflict(error) ? 409 : 400).json({
+      error: error instanceof Error ? error.message : "Unable to reject reversal",
+    });
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/reversals/:id/approve", requireRole("OWNER"), async (req, res) => {
+  const parsed = z.object({ reason: z.string().trim().max(500).optional() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  const reversalId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const request = await client.query(`SELECT * FROM "Reversal" WHERE "id"=$1 FOR UPDATE`, [reversalId]);
+    if (!request.rowCount) throw new Error("Reversal request not found");
+    const reversal = request.rows[0];
+    if (reversal.state === "APPROVED") {
+      await client.query("COMMIT");
+      return res.json({ id: reversalId, state: "APPROVED", replayed: true });
+    }
+    if (reversal.state !== "REQUESTED") throw new MoneyConflictError("Reversal request is no longer pending");
+    const entity = reversalEntitySchema.safeParse(reversal.entityType);
+    if (!entity.success) throw new Error("Unsupported reversal entity");
+    const sourceResult = await loadReversalSource(client, entity.data, reversal.entityId);
+    if (!sourceResult.rowCount) throw new Error("Original entry not found");
+    let originals = sourceResult.rows;
+    const original = originals[0];
+    if (entity.data === "CustodyMovement" && original.linkedRecord) {
+      const movementRows = await client.query(`
+        SELECT * FROM "CustodyEntry" WHERE "linkedRecord"=$1 AND "reason"<>'distribution'
+        ORDER BY "date","createdAt","id" FOR UPDATE
+      `, [original.linkedRecord]);
+      originals = movementRows.rows;
+    }
+    if (original.isReversal || original.state === "REVERSED" || original.reason === "reversal") {
+      throw new MoneyConflictError("Entry is already reversed");
+    }
+    const reversalDate = businessDateNow();
+    await assertDayOpen(client, reversalDate);
+
+    let dependentIds: string[] = [];
+    if (entity.data === "CashReceipt") {
+      const dependents = await client.query(`
+        SELECT d."id" FROM "CashDistribution" d
+        WHERE d."receiptId"=$1
+          AND NOT EXISTS (
+            SELECT 1 FROM "CashDistributionReversal" dr WHERE dr."distributionId"=d."id"
+          )
+        ORDER BY d."date",d."createdAt",d."id"
+      `, [reversal.entityId]);
+      dependentIds = dependents.rows.map((row) => row.id);
+    } else if (entity.data === "CustodyMovement") {
+      const linkedRecord = original.linkedRecord ?? original.id;
+      const accountIds = [...new Set(originals.map((row) => row.custodyId))];
+      await lockCustodyAccounts(client, accountIds);
+      const dependents = await dependentCashEntries(
+        client,
+        accountIds,
+        businessDateFrom(original.date),
+        original.createdAt,
+        linkedRecord,
+      );
+      dependentIds = dependents.map((row) => row.id);
+      for (const row of originals.filter((entry) => entry.direction === "in")) {
+        await assertCustodyBalanceAfterOutflow(client, row.custodyId, reversalDate, BigInt(row.amountPaise));
+      }
+    } else if (entity.data === "CashDistribution") {
+      await lockCustodyAccounts(client, [original.custodyId]);
+      if (original.acknowledged) {
+        const dependents = await dependentCashEntries(
+          client,
+          [original.custodyId],
+          businessDateFrom(original.date),
+          original.createdAt,
+          original.id,
+        );
+        dependentIds = dependents.map((row) => row.id);
+        await assertCustodyBalanceAfterOutflow(client, original.custodyId, reversalDate, BigInt(original.amountPaise));
+      }
+    } else if (entity.data === "VendorLedgerEntry" && original.kind === "CASH_PAYMENT") {
+      await lockCustodyAccounts(client, [original.custodyId]);
+      const dependents = await dependentCashEntries(
+        client,
+        [original.custodyId],
+        businessDateFrom(original.date),
+        original.createdAt,
+        original.id,
+      );
+      dependentIds = dependents.map((row) => row.id);
+    }
+    if (dependentIds.length) {
+      throw new MoneyConflictError("Reversal is blocked by later dependent cash movements", { dependents: dependentIds });
+    }
+
+    if (entity.data === "BankTransfer") {
+      await client.query(`
+        INSERT INTO "BankTransfer" (
+          "id","vendorId","vendorBankAccountId","bankAccountId","userId","date","amountPaise",
+          "utr","purpose","remarks","state","isReversal","reversesId","idempotencyKey","createdAt","updatedAt"
+        ) VALUES ($1,$2,$3,$4,$5,$6::date,$7,$8,'Reversal',$9,'POSTED',true,$10,$11,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+      `, [
+        `transfer-reverse-${randomUUID()}`, original.vendorId, original.vendorBankAccountId,
+        original.bankAccountId, req.user?.id, reversalDate, original.amountPaise,
+        `REV-${original.utr}-${randomUUID().slice(0, 8)}`, reversal.reason, original.id,
+        `reversal-post:${reversalId}`,
+      ]);
+    } else if (entity.data === "CashReceipt") {
+      await client.query(`
+        INSERT INTO "CashReceipt" (
+          "id","vendorId","userId","date","amountPaise","receivedBy","purpose","remarks",
+          "state","isReversal","reversesId","idempotencyKey","createdAt","updatedAt"
+        ) VALUES ($1,$2,$3,$4::date,$5,$6,'Reversal',$7,'POSTED',true,$8,$9,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+      `, [
+        `receipt-reverse-${randomUUID()}`, original.vendorId, req.user?.id, reversalDate,
+        original.amountPaise, original.receivedBy, reversal.reason, original.id,
+        `reversal-post:${reversalId}`,
+      ]);
+    } else if (entity.data === "VendorLedgerEntry") {
+      await client.query(`
+        INSERT INTO "VendorLedgerEntry" (
+          "id","vendorId","custodyId","userId","kind","state","isReversal","amountPaise",
+          "date","reference","note","reversesId","idempotencyKey","createdAt"
+        ) VALUES ($1,$2,$3,$4,$5,'POSTED',true,$6,$7::date,$8,$9,$10,$11,CURRENT_TIMESTAMP)
+      `, [
+        `vendor-entry-reverse-${randomUUID()}`, original.vendorId, original.custodyId,
+        req.user?.id, original.kind, original.amountPaise, reversalDate,
+        original.reference, reversal.reason, original.id, `reversal-post:${reversalId}`,
+      ]);
+      if (original.kind === "CASH_PAYMENT") {
+        await client.query(`
+          INSERT INTO "CustodyEntry" (
+            "id","custodyId","direction","amountPaise","reason","linkedRecord",
+            "counterparty","purpose","note","date","createdAt","updatedAt"
+          ) VALUES ($1,$2,'in',$3,'reversal',$4,$5,'Reversal of vendor cash payment',$6,$7::date,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+        `, [
+          `entry-${randomUUID()}`, original.custodyId, original.amountPaise, reversalId,
+          original.vendorId, reversal.reason, reversalDate,
+        ]);
+      }
+    } else if (entity.data === "CustodyMovement") {
+      for (const entry of originals) {
+        await client.query(`
+          INSERT INTO "CustodyEntry" (
+            "id","custodyId","direction","amountPaise","reason","linkedRecord",
+            "counterparty","purpose","note","date","createdAt","updatedAt"
+          ) VALUES ($1,$2,$3,$4,'reversal',$5,$6,$7,$8,$9::date,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+        `, [
+          `entry-${randomUUID()}`, entry.custodyId, entry.direction === "in" ? "out" : "in",
+          entry.amountPaise, reversalId, entry.counterparty, entry.purpose, reversal.reason, reversalDate,
+        ]);
+      }
+    } else if (entity.data === "CashDistribution") {
+      await client.query(`
+        INSERT INTO "CashDistributionReversal" ("id","distributionId","reversalId","amountPaise","date","createdAt")
+        VALUES ($1,$2,$3,$4,$5::date,CURRENT_TIMESTAMP)
+      `, [`distribution-reversal-${randomUUID()}`, original.id, reversalId, original.amountPaise, reversalDate]);
+    }
+
+    await client.query(`
+      UPDATE "Reversal"
+      SET "state"='APPROVED',"reviewedById"=$2,"reviewedAt"=CURRENT_TIMESTAMP,
+        "resolutionNote"=$3,"updatedAt"=CURRENT_TIMESTAMP
+      WHERE "id"=$1 AND "state"='REQUESTED'
+    `, [reversalId, req.user?.id, parsed.data.reason ?? null]);
+    await audit(req.user?.id, "APPROVE_REVERSAL", reversal.entityType, reversal.entityId, {
+      state: "REQUESTED",
+    }, {
+      state: "APPROVED",
+      reversalId,
+      effectiveDate: reversalDate,
+    }, req.ip, client);
+    await client.query("COMMIT");
+    return res.json({ id: reversalId, state: "APPROVED" });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    const message = error instanceof Error ? error.message : "Unable to approve reversal";
+    return res.status(isMoneyConflict(error) || (error as { code?: string }).code === "23505" ? 409 : 400)
+      .json({
+        error: message,
+        ...(isMoneyConflict(error) ? error.details : {}),
+      });
+  } finally {
+    client.release();
+  }
 });
 
 app.get("/custody/:id/opening-balance", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
@@ -1841,10 +2308,11 @@ app.get("/custody/:id/opening-balance", requireRole("OWNER", "CEO", "ACCOUNTS"),
       COALESCE((SELECT SUM("amountPaise") FROM "CustodyEntry" WHERE "custodyId"=$1 AND "direction"='in' AND "reason"<>'distribution'),0)
       - COALESCE((SELECT SUM("amountPaise") FROM "CustodyEntry" WHERE "custodyId"=$1 AND "direction"='out' AND "reason"<>'distribution'),0)
       + COALESCE((SELECT SUM("amountPaise") FROM "CashDistribution" WHERE "custodyId"=$1 AND "acknowledged"=true),0)
+      - COALESCE((SELECT SUM(dr."amountPaise") FROM "CashDistributionReversal" dr JOIN "CashDistribution" d ON d."id"=dr."distributionId"       WHERE d."custodyId"=$1 AND d."acknowledged"=true),0)
       AS balance
   `, [req.params.id])).rows[0].balance;
   res.json({
-    active: opening ? { ...opening, amountPaise: BigInt(opening.amountPaise).toString(), asOfDate: new Date(opening.asOfDate).toISOString().slice(0, 10) } : null,
+    active: opening ? { ...opening, amountPaise: BigInt(opening.amountPaise).toString(), asOfDate: businessDateFrom(opening.asOfDate) } : null,
     currentBalancePaise: BigInt(balance).toString(),
   });
 });
@@ -1858,12 +2326,13 @@ app.post("/custody/:id/opening-balance", requireRole("OWNER", "ACCOUNTS"), async
     idempotencyKey: z.string().uuid(),
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
-  if (parsed.data.asOfDate > new Date().toISOString().slice(0, 10)) return res.status(400).json({ error: "Opening balance cannot be future dated" });
+  if (parsed.data.asOfDate > businessDateNow()) return res.status(400).json({ error: "Opening balance cannot be future dated" });
   const idem = await pool.query(`SELECT "id","state" FROM "OpeningBalance" WHERE "idempotencyKey"=$1`, [parsed.data.idempotencyKey]);
   if (idem.rowCount) return res.status(200).json({ id: idem.rows[0].id, state: idem.rows[0].state, idempotent: true });
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    await assertDayOpen(client, parsed.data.amountPaise === 0 ? businessDateNow() : parsed.data.asOfDate);
     const old = (await client.query(`SELECT * FROM "OpeningBalance" WHERE "custodyId"=$1 AND "state"='ACTIVE' LIMIT 1`, [req.params.id])).rows[0];
     if (parsed.data.amountPaise === 0) {
       if (!old) { await client.query("ROLLBACK"); return res.status(404).json({ error: "No active opening balance" }); }
@@ -1903,7 +2372,7 @@ app.post("/custody/:id/opening-balance", requireRole("OWNER", "ACCOUNTS"), async
     res.status(pending ? 202 : 200).json({ id: openingId, state: pending ? "PENDING_APPROVAL" : "ACTIVE" });
   } catch (error: any) {
     await client.query("ROLLBACK");
-    res.status(400).json({ error: error.message });
+    res.status(isMoneyConflict(error) ? 409 : 400).json({ error: error.message });
   } finally { client.release(); }
 });
 
@@ -1928,7 +2397,7 @@ app.post("/custody/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   if (parsed.data.fromCustodyId === parsed.data.toCustodyId) return res.status(400).json({ error: "Source and destination must differ" });
-  if (parsed.data.date > new Date().toISOString().slice(0, 10)) return res.status(400).json({ error: "Transfer cannot be future dated" });
+  if (parsed.data.date > businessDateNow()) return res.status(400).json({ error: "Transfer cannot be future dated" });
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -1939,8 +2408,8 @@ app.post("/custody/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res
       await client.query("COMMIT");
       return res.status(200).json({ linkedRecord: previous.rows[0].linkedRecord, idempotent: true });
     }
-    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`custody-account:${parsed.data.fromCustodyId}`]);
     const custodyIds = [parsed.data.fromCustodyId, ...(parsed.data.toCustodyId ? [parsed.data.toCustodyId] : [])];
+    await lockCustodyAccounts(client, custodyIds);
     const custodyAccounts = await client.query(
       `SELECT "id","name" FROM "CustodyAccount" WHERE "id"=ANY($1::text[]) AND "active"=true FOR SHARE`,
       [custodyIds],
@@ -1950,16 +2419,13 @@ app.post("/custody/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res
     const destinationAccount = parsed.data.toCustodyId
       ? custodyAccounts.rows.find((account) => account.id === parsed.data.toCustodyId)
       : undefined;
-    const closed = await client.query(`SELECT 1 FROM "DayClose" WHERE "date"::date=$1::date AND "status"='APPROVED' LIMIT 1`, [parsed.data.date]);
-    if (closed.rowCount) throw new Error("Cannot transfer on a closed day");
-    const source = (await client.query(`
-      SELECT
-        COALESCE((SELECT SUM(CASE WHEN "direction"='in' THEN "amountPaise" ELSE -"amountPaise" END)
-          FROM "CustodyEntry" WHERE "custodyId"=$1 AND "reason"<>'distribution' AND "date"::date<=$2::date),0)
-        + COALESCE((SELECT SUM("amountPaise") FROM "CashDistribution"
-          WHERE "custodyId"=$1 AND "acknowledged"=true AND "date"::date<=$2::date),0) AS balance
-    `, [parsed.data.fromCustodyId, parsed.data.date])).rows[0].balance;
-    if (BigInt(source) < BigInt(parsed.data.amountPaise)) throw new Error("Transfer exceeds source custody balance");
+    await assertDayOpen(client, parsed.data.date);
+    const source = await assertCustodyBalanceAfterOutflow(
+      client,
+      parsed.data.fromCustodyId,
+      parsed.data.date,
+      BigInt(parsed.data.amountPaise),
+    );
     const isCustodyTransfer = Boolean(destinationAccount);
     const purpose = parsed.data.purpose ?? "Custody transfer";
     await client.query(`
@@ -1987,7 +2453,7 @@ app.post("/custody/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res
       VALUES (gen_random_uuid()::text,$1,$2,'CustodyMovement',$3,$4,$5,$6,CURRENT_TIMESTAMP)
     `, [
       req.user?.id ?? null, isCustodyTransfer ? "CUSTODY_TRANSFER" : "CASH_DISBURSEMENT",
-      linkedRecord, JSON.stringify({ fromCustodyId: parsed.data.fromCustodyId, sourceBalancePaise: source }),
+      linkedRecord, JSON.stringify({ fromCustodyId: parsed.data.fromCustodyId, sourceBalancePaise: source.toString() }),
       JSON.stringify({
         toCustodyId: parsed.data.toCustodyId ?? null,
         externalDestination: parsed.data.externalDestination ?? null,
@@ -2002,7 +2468,7 @@ app.post("/custody/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res
     res.status(201).json({ linkedRecord, amountPaise: parsed.data.amountPaise.toString(), type: isCustodyTransfer ? "TRANSFER" : "DISBURSEMENT" });
   } catch (error: any) {
     await client.query("ROLLBACK");
-    res.status(400).json({ error: error.message });
+    res.status(isMoneyConflict(error) ? 409 : 400).json({ error: error.message });
   } finally { client.release(); }
 });
 
@@ -2012,7 +2478,8 @@ app.get("/custody", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_req, res) =
       COALESCE((SELECT "amountPaise" FROM "OpeningBalance" o WHERE o."custodyId"=c."id" AND o."state"='ACTIVE' LIMIT 1),0) AS "openingPaise",
       COALESCE((SELECT SUM(e."amountPaise") FILTER (WHERE e."direction"='in' AND e."reason"<>'distribution') FROM "CustodyEntry" e WHERE e."custodyId"=c."id"),0)
       - COALESCE((SELECT SUM(e."amountPaise") FILTER (WHERE e."direction"='out' AND e."reason"<>'distribution') FROM "CustodyEntry" e WHERE e."custodyId"=c."id"),0)
-      + COALESCE((SELECT SUM(d."amountPaise") FROM "CashDistribution" d WHERE d."custodyId"=c."id" AND d."acknowledged"=true),0) AS balance
+      + COALESCE((SELECT SUM(d."amountPaise") FROM "CashDistribution" d WHERE d."custodyId"=c."id" AND d."acknowledged"=true),0)
+      - COALESCE((SELECT SUM(dr."amountPaise") FROM "CashDistributionReversal" dr JOIN "CashDistribution" d ON d."id"=dr."distributionId" WHERE d."custodyId"=c."id" AND d."acknowledged"=true),0) AS balance
     FROM "CustodyAccount" c ORDER BY c."name"
   `);
   res.json({ items: result.rows.map(({ balance, openingPaise, ...row }) => ({ ...row, openingPaise: BigInt(openingPaise ?? 0).toString(), balancePaise: BigInt(balance).toString() })) });
@@ -2043,6 +2510,14 @@ app.get("/custody/entries", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req,
       FROM "CustodyEntry" e
       JOIN "CustodyAccount" c ON c."id"=e."custodyId"
       WHERE e."reason"<>'distribution'
+      UNION ALL
+      SELECT dr."id",dr."date",d."custodyId",c."name" AS "custodyName",'out' AS "direction",
+        dr."amountPaise",'distribution-reversal' AS "reason",d."receiptId" AS "reference",
+        NULL AS "handedTo",NULL AS "acknowledgement",'Vendor distribution reversal' AS "counterparty",
+        NULL AS "purpose",NULL AS "note",'POSTED' AS "state",dr."createdAt"
+      FROM "CashDistributionReversal" dr
+      JOIN "CashDistribution" d ON d."id"=dr."distributionId"
+      JOIN "CustodyAccount" c ON c."id"=d."custodyId"
     ),
     entries_with_balance AS (
       SELECT ledger_entries.*,

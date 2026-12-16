@@ -165,8 +165,11 @@ describe("writes against the migrated vendor schema", () => {
 
   it("records a cash vendor payment in both ledgers transactionally", async () => {
     clientQuery.mockImplementation(async (sql: string) => {
-      if (sql.includes('SELECT "status" FROM "Vendor"')) {
+      if (sql.includes('SELECT "status","displayName" FROM "Vendor"')) {
         return { rows: [{ status: "ACTIVE" }], rowCount: 1 };
+      }
+      if (sql.includes('SUM(event."deltaPaise")')) {
+        return { rows: [{ effectiveDate: "2026-12-01", deltaPaise: "50000" }], rowCount: 1 };
       }
       if (sql.includes('SELECT "id" FROM "CustodyAccount"')) {
         return { rows: [{ id: "office" }], rowCount: 1 };
@@ -271,7 +274,7 @@ describe("writes against the migrated vendor schema", () => {
       if (sql.includes('SELECT "id","active" FROM "User"')) {
         return { rows: [{ id: "user-2", active: true }], rowCount: 1 };
       }
-      return { rows: [], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
     });
     vi.spyOn(pool, "connect").mockResolvedValue({ query: clientQuery, release: vi.fn() } as never);
 
@@ -382,6 +385,7 @@ describe("writes against the migrated vendor schema", () => {
         handedTo: "Office Custodian",
         acknowledgement: "Received in full",
         state: "ACKNOWLEDGED",
+        runningPaise: "25000",
       }],
       rowCount: 1,
     } as never);
@@ -430,6 +434,9 @@ describe("writes against the migrated vendor schema", () => {
   it("acknowledges a custody distribution once and prevents duplicate ledger credits", async () => {
     let acknowledged = false;
     clientQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('SELECT "id","date","custodyId","acknowledged"')) {
+        return { rows: [{ id: "distribution-1", date: new Date("2026-12-10T00:00:00.000Z"), custodyId: "office", acknowledged }], rowCount: 1 };
+      }
       if (sql.includes('UPDATE "CashDistribution"')) {
         if (acknowledged) return { rows: [], rowCount: 0 };
         acknowledged = true;
@@ -438,7 +445,7 @@ describe("writes against the migrated vendor schema", () => {
       if (sql.includes('SELECT "id" FROM "CashDistribution"')) {
         return { rows: acknowledged ? [{ id: "distribution-1" }] : [], rowCount: acknowledged ? 1 : 0 };
       }
-      return { rows: [], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
     });
     vi.spyOn(pool, "connect").mockResolvedValue({ query: clientQuery, release: vi.fn() } as never);
 
@@ -578,7 +585,7 @@ describe("writes against the migrated vendor schema", () => {
     expect(transferInsert?.[1][2]).toBe("vendor-bank-1");
   });
 
-  it("carries the vendor bank account into transfer reversals", async () => {
+  it("requests approval before posting transfer reversals", async () => {
     mockDatabase();
 
     const response = await request(app).post("/entries/transfer-1/reverse").set("x-test-role", "OWNER").send({
@@ -587,9 +594,8 @@ describe("writes against the migrated vendor schema", () => {
       idempotencyKey: "00000000-0000-4000-8000-000000000003",
     });
 
-    expect(response.status).toBe(201);
-    const reversalInsert = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "BankTransfer"'));
-    expect(reversalInsert?.[0]).toContain('"vendorBankAccountId"');
-    expect(reversalInsert?.[1][2]).toBe("vendor-bank-1");
+    expect(response.status).toBe(202);
+    expect(response.body.state).toBe("REQUESTED");
+    expect(clientQuery.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "BankTransfer"'))).toBe(false);
   });
 });

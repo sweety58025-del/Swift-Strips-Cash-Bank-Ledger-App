@@ -860,8 +860,10 @@ function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
               const isTransfer = line.type === "TRANSFER";
               const isCashPayment = line.type === "CASH_PAYMENT";
               const isOpening = line.type === "OPENING";
-              const isDebit = isTransfer || isCashPayment || (isOpening && BigInt(line.signedPaise) > 0n);
-              const isCredit = line.type === "RECEIPT" || line.type === "VENDOR_BILL" || (isOpening && BigInt(line.signedPaise) < 0n);
+              const baseDebit = isTransfer || isCashPayment || (isOpening && BigInt(line.signedPaise) > 0n);
+              const baseCredit = line.type === "RECEIPT" || line.type === "VENDOR_BILL" || (isOpening && BigInt(line.signedPaise) < 0n);
+              const isDebit = isReversal ? baseCredit : baseDebit;
+              const isCredit = isReversal ? baseDebit : baseCredit;
               const label = isOpening ? "Opening balance b/f" : line.type === "TRANSFER" ? line.utr || "Bank transfer" : line.type === "RECEIPT" ? line.receivedBy || "Cash received" : line.reference || (isCashPayment ? "Cash paid to vendor" : "Vendor bill");
               const entryType = isOpening ? "Opening" : isReversal ? "Reversal" : isTransfer ? "Transfer" : isCashPayment ? "Cash payment" : line.type === "VENDOR_BILL" ? "Vendor bill" : "Receipt";
               return <div className={`vendor-ledger-row ${isReversal ? "reversed-row" : ""}`} key={line.id}><div><strong>{label}</strong><small>{new Date(line.date).toLocaleDateString("en-IN")} {line.note && `· ${line.note}`} {line.reversesId && `· reverses ${line.reversesId}`}</small></div><span className={`entry-type ${isDebit ? "transfer" : "receipt"}`}>{entryType}</span><strong>{isDebit ? rupees(line.amountPaise) : "—"}</strong><strong>{isCredit ? rupees(line.amountPaise) : "—"}</strong><strong>{describeRunning(line.runningPaise)}</strong></div>;

@@ -1,0 +1,268 @@
+# Swift Cash Ledger: two-way tracking design
+
+Status: approved design for staged implementation. This document describes the
+target system; phase 3 implements only G6–G11. No production database, seed, or
+deployment is part of this work.
+
+## 1. Decisions and accounting invariants
+
+- Choose **Option B: cash lots and allocations**. It retains the current API and
+  tables during migration while giving every cash unit a traceable origin and
+  location. A source column cannot represent mixed-origin transfers and returns.
+- Store paise as PostgreSQL `BIGINT`; validate positive amounts at API boundaries.
+- Business-effective dates are PostgreSQL `DATE` values interpreted in
+  `Asia/Kolkata`. Audit and creation instants are `TIMESTAMPTZ`. Never derive an
+  Indian business date from `toISOString()` or the database session timezone.
+- During phase 3, legacy `TIMESTAMP WITHOUT TIME ZONE` event columns remain in
+  place. API PostgreSQL sessions use UTC, and projections interpret those stored
+  timestamps as UTC before deriving the `Asia/Kolkata` business date. Historical
+  rows whose original session timezone cannot be established require explicit
+  reconciliation before backfill; this assumption must not be silently applied
+  to production data.
+- No lot balance can be negative. A posting locks every affected account in
+  stable ID order, validates balances through all later effective dates, and
+  fails rather than moving saved allocations.
+- Persist posted money rows append-only. A correction is a separately linked,
+  approved reversal; never update or delete the original posted money row.
+- A retry with the same idempotency key returns the original result. Reusing the
+  key with different content is a conflict.
+- An exchange is a many-to-many matching relationship; it does not change the
+  posted bank or cash balances.
+- One ledger projection/service is the only balance source used by API,
+  dashboard, statements, exports, trace, and reconciliation.
+
+## 2. Source of truth by migration stage
+
+| Stage | Balance source of truth | Compatibility / reconciliation |
+|---|---|---|
+| Before phase 4 | Existing posted records: `BankTransfer`, `CashReceipt`, `VendorLedgerEntry`, `CustodyEntry`, acknowledged `CashDistribution`, and active openings. Current split calculations are known to disagree and are not treated as a unified ledger. | No parallel writes. |
+| Phase 3 (G6–G11) | Same existing tables, plus append-only counter-entries created only after an Owner-approved reversal. | Reversal request/decision rows are workflow records, not balance entries. |
+| Phase 4 shadow backfill | Existing tables remain the sole source used for user-visible balances. New lots, movement rows, and matches are shadow data. | Each transaction that dual-writes legacy and new representations does so in one database transaction. A reconciliation service compares both representations and blocks cutover on any unexplained difference. |
+| Phase 5+ cutover | New `CashLot`/`CashMovement`/`MovementLot` and `BankEntry` records, read through the shared ledger projection, become the sole balance source. | Legacy tables are compatibility projections/read-only history, never an independent balance source. Reconciliation remains available until the staging trial is accepted. |
+
+No phase may expose totals by adding both the old and new representations.
+
+## 3. Target tables and constraints
+
+Existing authentication, audit, vendor master, and encrypted vendor bank-account
+tables remain. The following tables are added or normalized in phase 4 onward.
+
+### `Party`
+
+- `id TEXT PRIMARY KEY`
+- `name TEXT NOT NULL`
+- `kind PartyKind NOT NULL` (`PERSON`, `PLACE`, `EXPENSE_HEAD`, `VENDOR`, `OTHER`)
+- `active BOOLEAN NOT NULL DEFAULT true`
+- timestamps
+- Unique active-name/kind key for selection; inactive parties remain in history.
+
+Cash paid to a named person, place, vendor, or expense head references `partyId`;
+free-text notes remain descriptive and are not the ledger counterparty.
+
+### `CashLot`
+
+- `id TEXT PRIMARY KEY`
+- `sourceType CashLotSourceType NOT NULL`
+- `sourceId TEXT NOT NULL` (receipt, approved opening, or approved surplus)
+- `sourceDate DATE NOT NULL`
+- `originalAmountPaise BIGINT NOT NULL CHECK (originalAmountPaise > 0)`
+- `attributionState` (`ATTRIBUTED`, `UNATTRIBUTED`)
+- optional `vendorId`, `createdById`, proof reference, and creation timestamp
+- unique `(sourceType, sourceId)` for one lot per source event.
+
+A lot identifies origin, not current location. Existing unprovable sources are
+explicitly `UNATTRIBUTED`; migration never guesses a vendor.
+
+### `CashMovement`
+
+- `id TEXT PRIMARY KEY`
+- `type CashMovementType NOT NULL` (`OPENING`, `RECEIPT`, `ALLOCATE`, `TRANSFER`,
+  `PAYMENT`, `RETURN`, `REVERSAL`, `DAY_CLOSE_ADJUSTMENT`)
+- `effectiveDate DATE NOT NULL`
+- `fromAccountId` / `toAccountId` (cash account references; nullable only for a
+  source/sink event), `partyId`, and optional related movement/payment IDs
+- `amountPaise BIGINT NOT NULL CHECK (amountPaise > 0)`
+- purpose, proof object key, `userId`, unique `idempotencyKey`, `reversesId`
+- timestamps.
+
+Movement facts are append-only. A separate append-only `CashMovementEvent`
+records `IN_TRANSIT`, `ACKNOWLEDGED`, `REJECTED`, and reversal decisions; the
+current state is a projection of those events, not an update to a posted
+movement.
+
+### `MovementLot`
+
+- `movementId`, `lotId`, `accountId`
+- `side` (`IN` or `OUT`)
+- `amountPaise BIGINT NOT NULL CHECK (amountPaise > 0)`
+- primary key `(movementId, lotId, accountId, side)` and foreign keys with
+  `ON DELETE RESTRICT`.
+- A deferred constraint trigger verifies, at commit, that the sum of the
+  applicable `MovementLot` side equals the movement amount and that only legal
+  sides/accounts exist for its type.
+
+An account/lot balance is derived from its `IN` less `OUT` allocations, ordered
+by effective date and creation order. Allocate oldest lot first; allow an
+explicit lot selection. Lock account rows and lot rows during a spend/transfer.
+The same lot IDs are used when returned or restored.
+
+### `CashMovementEvent`
+
+- `id`, `movementId`, state, actor, event timestamp, reason, optional idempotency
+  key
+- append-only; one allowed transition path per movement; a database constraint
+  prevents duplicate terminal transitions.
+
+For a transfer, `OUT` rows immediately debit the sender. Until acknowledgement,
+the receiver receives no spendable `IN` rows. The amount is reported as
+`IN_TRANSIT` in both account and consolidated reconciliation. Acknowledgement
+adds receiver `IN` rows for those same lots. Rejection adds sender `IN` rows for
+those same lots; it does not erase the transfer or choose replacement lots.
+
+### `BankEntry`
+
+- `id`, `bankAccountId`, `vendorId` (nullable), `direction` (`OUT`/`IN`)
+- `date DATE NOT NULL`, positive `amountPaise BIGINT`, normalized `utr`
+- purpose, proof reference, user, state, idempotency key, optional reversal link
+- globally unique normalized UTR (case/whitespace insensitive), including
+  entries without a selected account; account/date and vendor/date indexes.
+
+Use one table for both bank directions. An outgoing `BankTransfer` is migrated
+to an `OUT` entry; incoming bank money is `IN`. A bank account with no opening
+balance is labelled **recorded transactions**, not an actual bank balance.
+
+### `ExchangeMatch`
+
+- `id`, `bankEntryId`
+- exactly one of `cashReceiptId` or `cashMovementId` (the latter represents
+  cash paid/handed over for incoming bank money)
+- positive `amountPaise`, actor, date, idempotency key, optional reversal link
+- foreign keys and deferred/locked aggregate validation: active matches cannot
+  exceed either bank or cash side; both sides must belong to the same vendor.
+
+Multiple rows permit partial and many-to-many matching. Exchange status is
+derived (`OPEN`, `PARTIAL`, `MATCHED`, `DISPUTED`) from active matches.
+
+### Reversal and close records
+
+Extend `Reversal` with idempotency, decision actor/timestamps, and rejection
+reason. It identifies a typed immutable source event. `REQUESTED` and `REJECTED`
+requests do not write balance rows. Owner approval validates dependants and
+creates append-only counter-entries linked to the source; the original is
+unchanged. A reversal with live dependants is blocked with the dependent IDs.
+Phase 3 adds a database-enforced single live request/approval per source and
+single reversal-per-original constraints, including normalized global UTR
+uniqueness. These constraints protect concurrent writers in addition to the
+transactional API checks.
+
+`DayClose` records the account-level count, projection balance, difference,
+counting user, approval user, and status. A separate `DayCloseAdjustment`
+records reason, signed difference, request/approval actors, and linked lot rows.
+Only Owner approval posts an adjustment. A surplus creates a new unattributed
+lot. A shortage consumes explicitly named lots; it cannot force a lot below
+zero. Close adjustments remain visible separately from ordinary receipts and
+payments.
+
+## 4. API and screens
+
+Money writes require authentication, role checks, idempotency, a single
+transactional service, a closed-day check, appropriate row/advisory locks, and
+an audit event. Accounts may record money and request reversals; Owner approves
+or rejects reversals and close adjustments; CEO can read/export only.
+
+Target API (phase 3 implements only routes needed for G6–G11):
+
+- `POST /cash-movements`, `POST /cash-movements/:id/acknowledge`,
+  `POST /cash-movements/:id/reject`, `POST /cash-movements/:id/returns`
+- `GET /ledgers/:kind/:id` with date range, opening balance, pagination, CSV and
+  printable output
+- `GET /trace/bank-entries/:id`, `GET /trace/cash-movements/:id`
+- `GET /exchange-matches`, `POST /exchange-matches`
+- `POST /entries/:id/reverse`, `GET /approvals/reversals`,
+  `POST /reversals/:id/approve`, `POST /reversals/:id/reject`
+- `GET /day-close`, `POST /day-close/count`, `POST /day-close/:id/approve`,
+  `POST /day-close/:id/adjustments`, and reconciliation/export endpoints.
+
+Screens:
+
+- Record Money: event type, source/destination, date, purpose, proof, balance
+  before/after, chosen lots, and in-transit state.
+- Cash Pool, Home, Office, and each custodian: dated statement, source lots,
+  transfer, payment, return, and acknowledgement.
+- Vendor, company bank, party/expense, and consolidated ledgers with opening
+  balances, running totals, filters, CSV/Excel export, print, and mobile layouts.
+- Trace timeline from UTR/receipt through every lot movement to use/return.
+- Matching, approvals, day close, and reconciliation views.
+
+The existing design system and both themes remain. New pages are not implemented
+as placeholders after their phase is approved.
+
+## 5. Existing `TO_PAY` cash openings
+
+Before any backfill, run a read-only inventory of every custody `OpeningBalance`
+in `TO_PAY`, including active, pending, reversed, date, amount, and linked
+entries. Do not convert a signed negative opening into a cash lot: lots are
+strictly positive.
+
+For each active `TO_PAY` row, an Owner must establish which case applies:
+
+1. If it is a payable/shortage rather than physical cash, retain it as an
+   explicitly classified opening liability/shortage adjustment with its
+   original reference; it does not create spendable cash.
+2. If it was intended to represent physical cash on hand, require a physical
+   count and proof, then use an Owner-approved append-only correction: reverse
+   the old opening and create a correctly directed positive opening lot. Do not
+   silently flip direction or backdate it.
+3. If its meaning cannot be proven, retain it in an unresolved opening
+   reconciliation queue; stop that account's cutover until the Owner resolves
+   it. Never guess or create a negative lot.
+
+Reconcile each account's pre-migration signed balance and approved correction
+to the new account balance before cutover.
+
+## 6. Backfill, cutover, rollback
+
+1. Back up the database and prove restore on an isolated local/staging copy.
+2. Inventory accounts, openings (especially `TO_PAY`), transfers, receipts,
+   distributions, entries, reversals, pending approvals, and UTR duplicates.
+3. Create one lot per receipt and approved positive opening; create an
+   unattributed lot only where cash existence is supported but source is not
+   provable. Do not invent vendor, location, user, or proof.
+4. Rebuild movements from verified records. A custody transfer is one origin
+   lot moving locations, not a new lot. Do not count mirrored `CustodyEntry`
+   distribution rows and `CashDistribution` twice. Keep pending distributions
+   in transit, not spendable. Preserve pending reversal requests and day-close
+   approvals.
+5. Dual-write legacy compatibility and new ledger rows in one transaction.
+   Reconcile balances per bank account, vendor, cash account, and party on every
+   migration batch. Stop on any unexplained difference.
+6. Rehearse cutover on a production-data copy. At approved cutover, pause writes,
+   capture a final snapshot/watermark, verify all reconciliations, switch reads,
+   then resume writes. Never run demo seeds against production.
+7. Rollback before new writes: switch reads/writes to the legacy source and
+   restore the pre-cutover snapshot if needed. After new writes resume, do not
+   drop or overwrite them; pause writes, export/reconcile post-watermark events,
+   apply verified compensating entries to the legacy source, then switch back.
+   No destructive down migration is permitted without a separately approved,
+   proven rollback.
+
+Keep the vendor encryption key and hash salt unchanged throughout backup,
+restore, migration, and deployment.
+
+## 7. Phase boundaries and verification
+
+- Phase 1 audit: confirmed API and UI gaps G1–G14; the failing gap tests live in
+  `apps/api/test/two-way-gaps.test.ts`.
+- Phase 2 design: this document.
+- Phase 3: G6–G11 only (dependent-safe approved reversals, later-date
+  non-negative validation, shared closed-day checks, global duplicate UTR
+  protection, approval/rejection workflow, and reversal of supported movements).
+- Phase 4 onward: lot schema/backfill, single write service, remaining APIs and
+  screens, and release/trial. Not part of phase 3.
+
+Use local PostgreSQL for API and migration tests. Add focused tests for partial
+and excess receipts, multiple vendors, later-date backdating, closed days,
+dependent reversals, partial returns, idempotent retries, competing payouts,
+role restrictions, day-close adjustments, and large-ledger pagination. Exercise
+the migration on a restored data copy before any real-data rollout. Report all
+unrun PostgreSQL concurrency, browser, restore, and staging/trial checks.

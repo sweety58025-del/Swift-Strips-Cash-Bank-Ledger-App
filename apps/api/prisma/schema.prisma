@@ -302,6 +302,7 @@ model CashDistribution {
   updatedAt       DateTime           @updatedAt
   receipt         CashReceipt        @relation(fields: [receiptId], references: [id])
   custody         CustodyAccount     @relation(fields: [custodyId], references: [id])
+  reversal        CashDistributionReversal?
 
   @@index([receiptId])
 }
@@ -331,6 +332,7 @@ model VendorLedgerEntry {
   userId         String
   kind           VendorLedgerEntryKind
   state          VendorLedgerEntryState @default(POSTED)
+  isReversal     Boolean                @default(false)
   amountPaise    BigInt
   date           DateTime
   reference      String?
@@ -347,16 +349,34 @@ model VendorLedgerEntry {
   @@index([reversesId])
 }
 
+model CashDistributionReversal {
+  id             String          @id @default(cuid())
+  distributionId String          @unique
+  reversalId     String          @unique
+  amountPaise    BigInt
+  date           DateTime        @db.Date
+  createdAt      DateTime        @default(now())
+  distribution   CashDistribution @relation(fields: [distributionId], references: [id], onDelete: Restrict)
+  reversal       Reversal        @relation(fields: [reversalId], references: [id], onDelete: Restrict)
+}
+
 model Reversal {
-  id          String        @id @default(cuid())
-  requesterId String
-  reason      String
-  state       ApprovalState @default(REQUESTED)
-  entityType  String
-  entityId    String
-  createdAt   DateTime      @default(now())
-  updatedAt   DateTime      @updatedAt
-  requester   User          @relation(fields: [requesterId], references: [id])
+  id              String                    @id @default(cuid())
+  requesterId     String
+  reason          String
+  state           ApprovalState             @default(REQUESTED)
+  entityType      String
+  entityId        String
+  idempotencyKey  String?                   @unique
+  reviewedById    String?
+  reviewedAt      DateTime?
+  resolutionNote  String?
+  createdAt       DateTime                  @default(now())
+  updatedAt       DateTime                  @updatedAt
+  requester       User                      @relation(fields: [requesterId], references: [id])
+  distributionReversal CashDistributionReversal?
+
+  @@index([state, createdAt])
 }
 
 model Adjustment {

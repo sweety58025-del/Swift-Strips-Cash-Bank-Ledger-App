@@ -79,7 +79,11 @@ describe("authentication flows", () => {
   });
 
   it("returns an enumeration-safe password reset acknowledgement", async () => {
-    const query = vi.spyOn(pool, "query").mockResolvedValue({ rows: [], rowCount: 0 } as never);
+    const clientQuery = vi.fn().mockResolvedValue({ rows: [], rowCount: 0 });
+    const connect = vi.spyOn(pool, "connect").mockResolvedValue({
+      query: clientQuery,
+      release: vi.fn(),
+    } as never);
     try {
       const first = await request(app).post("/auth/password-reset-request").send({ email: "unknown@example.test" });
       const second = await request(app).post("/auth/password-reset-request").send({ email: "someone@example.test" });
@@ -88,9 +92,11 @@ describe("authentication flows", () => {
       expect(first.body).toEqual({ accepted: true });
       expect(second.body).toEqual(first.body);
       expect(first.headers["cache-control"]).toContain("no-store");
-      expect(query).toHaveBeenCalledTimes(2);
+      expect(connect).toHaveBeenCalledTimes(2);
+      expect(clientQuery.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO "AuthPasswordResetRequest"'))).toHaveLength(2);
+      expect(clientQuery.mock.calls.filter(([sql]) => sql === "COMMIT")).toHaveLength(2);
     } finally {
-      query.mockRestore();
+      connect.mockRestore();
     }
   });
 
