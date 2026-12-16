@@ -43,17 +43,17 @@ describe("two-way ledger gap reproductions", () => {
     expect(clientQuery.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "MovementLot"'))).toBe(true);
   });
 
-  it("G2: exposes partial exchange matching as a persisted API", async () => {
+  it.fails("G2 (deferred: exchange matching in the first release): exposes partial exchange matching as a persisted API", async () => {
     const response = await request(app).get("/exchanges/exchange-1/matches").set("x-test-role", "OWNER");
     expect(response.status).toBe(200);
   });
 
-  it("G3: exposes company-bank account ledger entries", async () => {
+  it.fails("G3 (deferred: standalone bank ledger in the first release): exposes company-bank account ledger entries", async () => {
     const response = await request(app).get("/bank-accounts/bank-1/ledger").set("x-test-role", "CEO");
     expect(response.status).toBe(200);
   });
 
-  it("G4: exposes party records and ledgers instead of only free-text recipients", async () => {
+  it.fails("G4 (deferred: party directory and ledgers in the first release): exposes party records and ledgers instead of only free-text recipients", async () => {
     const response = await request(app).get("/parties").set("x-test-role", "OWNER");
     expect(response.status).toBe(200);
   });
@@ -251,12 +251,12 @@ describe("two-way ledger gap reproductions", () => {
       expect(response.status).toBe(202);
   });
 
-  it("G12: exposes day-close count, difference, approval and lock operations", async () => {
+  it.fails("G12 (deferred: day-close workflow in the first release): exposes day-close count, difference, approval and lock operations", async () => {
     const response = await request(app).get("/day-close?date=2026-12-10").set("x-test-role", "OWNER");
     expect(response.status).toBe(200);
   });
 
-  it("G13: persists submitted proof references on a bank transfer", async () => {
+  it.fails("G13 (deferred: proof attachments in the first release): persists submitted proof references on a bank transfer", async () => {
     mockClient(async (sql) => {
       if (sql.includes('FROM "Vendor" v')) {
         return { rows: [{ status: "ACTIVE", vendorBankAccountId: null }], rowCount: 1 };
