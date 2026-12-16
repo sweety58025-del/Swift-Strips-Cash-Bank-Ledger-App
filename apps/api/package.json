@@ -8,6 +8,7 @@
     "start": "node dist/index.js",
     "test": "vitest run",
     "db:migrate": "tsx prisma/pre-migrate-vendor-accounts.ts && prisma migrate deploy",
+    "db:backfill:cash-ledger": "tsx prisma/backfill-cash-ledger.ts",
     "db:seed": "tsx prisma/seed.ts",
     "db:seed:demo": "tsx prisma/seed-demo.ts",
     "db:seed:owner": "tsx prisma/seed-owner.ts",

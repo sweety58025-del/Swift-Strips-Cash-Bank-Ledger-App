@@ -45,7 +45,7 @@ async function submitCredentials(page: Page) {
 
 test.beforeEach(async ({ page }) => {
   await page.route("**/api/auth/me", (route) => setJson(route, 401, { error: "Authentication required" }));
-  await page.route("**/api/dashboard/summary", (route) => setJson(route, 200, resetSummary));
+  await page.route("**/api/dashboard/summary**", (route) => setJson(route, 200, resetSummary));
 });
 
 test("keeps the sign-in page within the viewport on desktop and mobile", async ({ page }) => {
@@ -147,7 +147,7 @@ test("verifies and auto-submits a pasted six-digit code", async ({ page, context
     loggedIn = true;
     await setJson(route, 200, { authenticated: true });
   });
-  await page.route("**/api/dashboard/summary", (route) => setJson(route, 200, resetSummary));
+  await page.route("**/api/dashboard/summary**", (route) => setJson(route, 200, resetSummary));
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await openSignIn(page);
   await submitCredentials(page);
@@ -155,7 +155,7 @@ test("verifies and auto-submits a pasted six-digit code", async ({ page, context
   await expect(code).toBeFocused();
   await page.evaluate(() => navigator.clipboard.writeText("123456"));
   await code.press("Control+V");
-  await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Ledger overview" })).toBeVisible();
 });
 
 test("clears a rejected TOTP code and shows retry information", async ({ page }) => {

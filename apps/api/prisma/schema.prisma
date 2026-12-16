@@ -113,6 +113,14 @@ model User {
   handledResetRequests AuthPasswordResetRequest[]
   openingBalances      OpeningBalance[]
   ledgerEntries        VendorLedgerEntry[]
+  cashLots             CashLot[]
+  cashMovements        CashMovement[]
+  cashMovementEvents   CashMovementEvent[]
+  bankEntries          BankEntry[]
+  exchangeMatches      ExchangeMatch[]
+  cashOpeningReviews   CashOpeningReview[]
+  dayCloseRequests     DayCloseAdjustment[]    @relation("DayCloseAdjustmentRequester")
+  dayCloseApprovals    DayCloseAdjustment[]    @relation("DayCloseAdjustmentApprover")
 }
 
 model AuthRecoveryCode {
@@ -173,6 +181,9 @@ model Vendor {
   receipts        CashReceipt[]
   openingBalances OpeningBalance[]
   ledgerEntries   VendorLedgerEntry[]
+  cashLots        CashLot[]
+  cashMovements   CashMovement[]
+  bankEntries     BankEntry[]
 }
 
 model VendorBankAccount {
@@ -213,6 +224,7 @@ model BankAccount {
   createdAt DateTime       @default(now())
   updatedAt DateTime       @updatedAt
   transfers BankTransfer[]
+  bankEntries BankEntry[]
 
   @@unique([bankName, accountNo])
 }
@@ -269,6 +281,7 @@ model CashReceipt {
   vendor         Vendor             @relation(fields: [vendorId], references: [id])
   user           User               @relation(fields: [userId], references: [id])
   distributions  CashDistribution[]
+  exchangeMatches ExchangeMatch[]
 
   @@index([vendorId, date])
 }
@@ -285,6 +298,8 @@ model CustodyAccount {
   distributions   CashDistribution[]
   openingBalances OpeningBalance[]
   ledgerEntries   VendorLedgerEntry[]
+  cashLedgerAccount CashLedgerAccount?
+  cashOpeningReviews CashOpeningReview[]
 }
 
 model CashDistribution {
@@ -360,6 +375,241 @@ model CashDistributionReversal {
   reversal       Reversal        @relation(fields: [reversalId], references: [id], onDelete: Restrict)
 }
 
+model CashLedgerAccount {
+  id              String   @id
+  name            String
+  kind            String
+  legacyCustodyId String?  @unique
+  active          Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  legacyCustody   CustodyAccount?       @relation(fields: [legacyCustodyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  fromMovements   CashMovement[]        @relation("CashMovementFrom")
+  toMovements     CashMovement[]        @relation("CashMovementTo")
+  movementLots    MovementLot[]
+  adjustments     DayCloseAdjustment[]
+  backfillChecks  CashLedgerBackfillCheck[]
+
+  @@index([kind, active])
+}
+
+model Party {
+  id        String   @id
+  name      String
+  kind      String
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  movements CashMovement[]
+
+  @@index([kind, active, name])
+}
+
+model CashLot {
+  id                  String   @id
+  sourceType          String
+  sourceId            String
+  sourceDate          DateTime @db.Date
+  originalAmountPaise BigInt
+  attributionState    String   @default("ATTRIBUTED")
+  vendorId            String?
+  createdById         String?
+  createdAt           DateTime @default(now())
+  vendor              Vendor?                    @relation(fields: [vendorId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  createdBy           User?                      @relation(fields: [createdById], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  movementLots        MovementLot[]
+  adjustmentLots      DayCloseAdjustmentLot[]
+
+  @@unique([sourceType, sourceId])
+  @@index([sourceDate, createdAt, id])
+  @@index([vendorId, sourceDate])
+}
+
+model CashMovement {
+  id               String   @id
+  sequence         BigInt   @unique @default(autoincrement())
+  type             String
+  effectiveDate    DateTime @db.Date
+  fromAccountId    String?
+  toAccountId      String?
+  partyId          String?
+  vendorId         String?
+  sourceType       String?
+  sourceId         String?
+  amountPaise      BigInt
+  vendorDeltaPaise BigInt   @default(0)
+  purpose          String?
+  counterpartySnapshot String?
+  proofUrl         String?
+  userId           String?
+  idempotencyKey   String   @unique
+  reversesId       String?
+  createdAt        DateTime @default(now())
+  fromAccount      CashLedgerAccount? @relation("CashMovementFrom", fields: [fromAccountId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  toAccount        CashLedgerAccount? @relation("CashMovementTo", fields: [toAccountId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  party            Party?              @relation(fields: [partyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  vendor           Vendor?             @relation(fields: [vendorId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  user             User?               @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  reverses         CashMovement?       @relation("CashMovementReversal", fields: [reversesId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  reversedBy       CashMovement[]      @relation("CashMovementReversal")
+  lots             MovementLot[]
+  events           CashMovementEvent[]
+  matches          ExchangeMatch[]
+
+  @@index([effectiveDate, createdAt, id])
+  @@index([effectiveDate, sequence])
+  @@index([vendorId, effectiveDate])
+  @@index([fromAccountId, effectiveDate])
+  @@index([toAccountId, effectiveDate])
+}
+
+model MovementLot {
+  movementId  String
+  lotId       String
+  accountId   String
+  side        String
+  amountPaise BigInt
+  movement    CashMovement      @relation(fields: [movementId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  lot         CashLot           @relation(fields: [lotId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  account     CashLedgerAccount @relation(fields: [accountId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@id([movementId, lotId, accountId, side])
+  @@index([lotId, accountId])
+  @@index([accountId, movementId])
+}
+
+model CashMovementEvent {
+  id             String   @id
+  movementId     String
+  state          String
+  actorId        String?
+  reason         String?
+  idempotencyKey String?  @unique
+  createdAt      DateTime @default(now())
+  movement       CashMovement @relation(fields: [movementId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  actor          User?        @relation(fields: [actorId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([movementId, createdAt, id])
+}
+
+model BankEntry {
+  id                   String   @id
+  bankAccountId        String?
+  vendorId             String?
+  direction            String
+  date                 DateTime @db.Date
+  amountPaise          BigInt
+  utr                  String
+  purpose              String?
+  proofUrl             String?
+  state                String   @default("POSTED")
+  createdById          String?
+  idempotencyKey       String   @unique
+  legacyBankTransferId String?  @unique
+  reversesId           String?
+  createdAt            DateTime @default(now())
+  bankAccount          BankAccount? @relation(fields: [bankAccountId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  vendor               Vendor?      @relation(fields: [vendorId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  createdBy            User?        @relation(fields: [createdById], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  reverses             BankEntry?   @relation("BankEntryReversal", fields: [reversesId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  reversedBy           BankEntry[]  @relation("BankEntryReversal")
+  matches              ExchangeMatch[]
+
+  @@index([bankAccountId, date, createdAt])
+  @@index([vendorId, date])
+}
+
+model ExchangeMatch {
+  id             String   @id
+  bankEntryId    String
+  cashReceiptId  String?
+  cashMovementId String?
+  date           DateTime @db.Date
+  amountPaise    BigInt
+  userId         String?
+  reversesId     String?
+  idempotencyKey String   @unique
+  createdAt      DateTime @default(now())
+  bankEntry      BankEntry      @relation(fields: [bankEntryId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  cashReceipt    CashReceipt?   @relation(fields: [cashReceiptId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  cashMovement   CashMovement? @relation(fields: [cashMovementId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  user           User?          @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  reverses       ExchangeMatch? @relation("ExchangeMatchReversal", fields: [reversesId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  reversedBy     ExchangeMatch[] @relation("ExchangeMatchReversal")
+
+  @@index([bankEntryId, createdAt])
+  @@index([cashReceiptId])
+  @@index([cashMovementId])
+  @@index([date])
+}
+
+model DayCloseAdjustment {
+  id            String    @id
+  dayCloseId    String
+  accountId     String
+  amountPaise   BigInt
+  reason        String
+  state         String    @default("REQUESTED")
+  requestedById String
+  approvedById  String?
+  createdAt     DateTime  @default(now())
+  approvedAt    DateTime?
+  dayClose      DayClose          @relation(fields: [dayCloseId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  account       CashLedgerAccount @relation(fields: [accountId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  requestedBy   User              @relation("DayCloseAdjustmentRequester", fields: [requestedById], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  approvedBy    User?             @relation("DayCloseAdjustmentApprover", fields: [approvedById], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  lots          DayCloseAdjustmentLot[]
+
+  @@index([dayCloseId, state])
+  @@index([accountId, createdAt])
+}
+
+model DayCloseAdjustmentLot {
+  adjustmentId String
+  lotId        String
+  side         String
+  amountPaise  BigInt
+  adjustment   DayCloseAdjustment @relation(fields: [adjustmentId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  lot          CashLot            @relation(fields: [lotId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@id([adjustmentId, lotId, side])
+}
+
+model CashOpeningReview {
+  id                 String   @id
+  openingBalanceId   String   @unique
+  custodyAccountId   String
+  direction          String
+  amountPaise        BigInt
+  openingState       String
+  reviewState        String   @default("UNRESOLVED")
+  classification     String?
+  reason             String?
+  reviewedById       String?
+  reviewedAt         DateTime?
+  createdAt          DateTime @default(now())
+  openingBalance     OpeningBalance @relation(fields: [openingBalanceId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  custodyAccount     CustodyAccount @relation(fields: [custodyAccountId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  reviewedBy         User?          @relation(fields: [reviewedById], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([custodyAccountId, reviewState])
+}
+
+model CashLedgerBackfillCheck {
+  id                    String   @id
+  cashLedgerAccountId   String
+  legacyBalancePaise    BigInt
+  shadowBalancePaise    BigInt
+  unresolvedPaise       BigInt  @default(0)
+  differencePaise       BigInt
+  status                String
+  details               String?
+  createdAt             DateTime @default(now())
+  cashLedgerAccount     CashLedgerAccount @relation(fields: [cashLedgerAccountId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([cashLedgerAccountId, createdAt])
+}
+
 model Reversal {
   id              String                    @id @default(cuid())
   requesterId     String
@@ -416,6 +666,7 @@ model DayClose {
   approvedById    String?
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
+  adjustments     DayCloseAdjustment[]
 }
 
 model OpeningBalance {
@@ -437,6 +688,7 @@ model OpeningBalance {
   vendor         Vendor?             @relation(fields: [vendorId], references: [id], onDelete: Restrict)
   custody        CustodyAccount?     @relation(fields: [custodyId], references: [id], onDelete: Restrict)
   creator        User                @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  cashOpeningReview CashOpeningReview?
 
   @@index([vendorId, state])
   @@index([custodyId, state])

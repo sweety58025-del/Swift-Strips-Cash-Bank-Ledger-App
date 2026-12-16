@@ -1427,6 +1427,7 @@ app.post("/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`idempotency:BankTransfer:${parsed.data.idempotencyKey}`]);
     const previous = await client.query(`SELECT "id" FROM "BankTransfer" WHERE "idempotencyKey"=$1`, [parsed.data.idempotencyKey]);
     if (previous.rowCount) {
       await client.query("COMMIT");

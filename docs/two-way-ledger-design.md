@@ -1,8 +1,9 @@
 # Swift Cash Ledger: two-way tracking design
 
-Status: approved design for staged implementation. This document describes the
-target system; phase 3 implements only G6–G11. No production database, seed, or
-deployment is part of this work.
+Status: approved design for staged implementation. Phase 3 implements G6–G11;
+phase 4 adds the shadow schema and guarded backfill. Legacy tables remain the
+balance source of truth. No production database, seed, or deployment is part of
+this work.
 
 ## 1. Decisions and accounting invariants
 
@@ -47,6 +48,17 @@ No phase may expose totals by adding both the old and new representations.
 Existing authentication, audit, vendor master, and encrypted vendor bank-account
 tables remain. The following tables are added or normalized in phase 4 onward.
 
+### `CashLedgerAccount`
+
+- `id TEXT PRIMARY KEY`, `name`, `kind` (`POOL` or `CUSTODY`), `active`
+- nullable unique `legacyCustodyId` mapping to an existing `CustodyAccount`
+- exactly one `POOL` row; one mapped row per legacy custody account.
+
+This is the shadow-ledger account namespace. It gives the unallocated Cash Pool
+its own ledger without adding a second visible custody account. Phase 4's
+migration also ensures the existing Home Custody and Office Cash Box rows exist
+and maps all custody accounts. Legacy balances remain authoritative.
+
 ### `Party`
 
 - `id TEXT PRIMARY KEY`
@@ -76,6 +88,7 @@ explicitly `UNATTRIBUTED`; migration never guesses a vendor.
 ### `CashMovement`
 
 - `id TEXT PRIMARY KEY`
+- monotonically assigned `sequence BIGSERIAL UNIQUE` for deterministic ordering
 - `type CashMovementType NOT NULL` (`OPENING`, `RECEIPT`, `ALLOCATE`, `TRANSFER`,
   `PAYMENT`, `RETURN`, `REVERSAL`, `DAY_CLOSE_ADJUSTMENT`)
 - `effectiveDate DATE NOT NULL`
@@ -99,7 +112,9 @@ movement.
   `ON DELETE RESTRICT`.
 - A deferred constraint trigger verifies, at commit, that the sum of the
   applicable `MovementLot` side equals the movement amount and that only legal
-  sides/accounts exist for its type.
+  sides/accounts exist for its type. A second deferred trigger checks lot
+  source dates and the running balance for each lot/account; any negative
+  historical balance rejects the transaction.
 
 An account/lot balance is derived from its `IN` less `OUT` allocations, ordered
 by effective date and creation order. Allocate oldest lot first; allow an
@@ -139,6 +154,8 @@ balance is labelled **recorded transactions**, not an actual bank balance.
 - positive `amountPaise`, actor, date, idempotency key, optional reversal link
 - foreign keys and deferred/locked aggregate validation: active matches cannot
   exceed either bank or cash side; both sides must belong to the same vendor.
+  A database trigger locks both source rows before insert, checks the direction
+  and vendor, and serializes concurrent partial matches.
 
 Multiple rows permit partial and many-to-many matching. Exchange status is
 derived (`OPEN`, `PARTIAL`, `MATCHED`, `DISPUTED`) from active matches.
@@ -162,6 +179,40 @@ Only Owner approval posts an adjustment. A surplus creates a new unattributed
 lot. A shortage consumes explicitly named lots; it cannot force a lot below
 zero. Close adjustments remain visible separately from ordinary receipts and
 payments.
+
+`CashOpeningReview` preserves every custody `TO_PAY` opening without turning it
+into a cash lot. Active and pending rows remain unresolved until Owner
+classification; reversed rows are retained as historical review records.
+`CashLedgerBackfillCheck` stores old balance, shadow balance, unresolved amount,
+difference, and `MATCHED`/`BLOCKED`/`MISMATCH` status per mapped account.
+
+## 3.1 Phase 4 shadow migration and backfill
+
+- The migrations create the shadow tables, constraints and account mappings.
+  They create Home Custody and Office Cash Box when absent, map every existing
+  custody account, and require exactly one Cash Pool account.
+- Run the data backfill explicitly with `npm run db:backfill:cash-ledger` only
+  against a rehearsed local/staging copy. It uses a serializable transaction
+  and an advisory lock; deterministic legacy IDs make retries idempotent.
+- Receipt and approved positive `TO_TAKE` opening lots retain their known
+  vendor/source. Acknowledged distributions move the same lot from Cash Pool
+  to custody. Pending distributions debit the pool, stay in transit, and do not
+  create a receiver-side allocation. Transfers and outflows are rebuilt with
+  oldest-first lot allocations; unprovable inbound sources become explicitly
+  unattributed lots.
+- `TO_PAY` openings are stored in `CashOpeningReview`, not converted into
+  negative lots. Their active signed amount is represented separately during
+  reconciliation, and any active/pending unresolved review blocks cutover.
+- Per-account legacy and shadow balances are compared in the same backfill
+  transaction. A mismatch or any negative lot rolls the transaction back.
+  A matched account with unresolved `TO_PAY` is recorded as `BLOCKED`, not
+  treated as cleared.
+- Existing `Exchange.transferIds`/`receiptIds` arrays are not converted into
+  amount-bearing matches: they contain no reliable matching amounts. Those
+  historical items remain unmatched for manual review.
+- This phase does not change application balance reads or writes and does not
+  write parallel legacy/new rows. The legacy tables remain authoritative until
+  a separately approved write-service phase.
 
 ## 4. API and screens
 
@@ -197,12 +248,20 @@ Screens:
 The existing design system and both themes remain. New pages are not implemented
 as placeholders after their phase is approved.
 
+### Deferred gap assignments
+
+- **Phase 6 — Reconciliation and Evidence:** G12 day-close count, difference,
+  Owner approval and lock; G13 proof attachment and viewing. Phase 4 may add
+  their storage tables, but it does not add their API routes or UI.
+- Phase 4 is shadow data only: it does not switch balance reads or writes to
+  the new tables.
+
 ## 5. Existing `TO_PAY` cash openings
 
-Before any backfill, run a read-only inventory of every custody `OpeningBalance`
-in `TO_PAY`, including active, pending, reversed, date, amount, and linked
-entries. Do not convert a signed negative opening into a cash lot: lots are
-strictly positive.
+Run a read-only inventory of every custody `OpeningBalance` in `TO_PAY`,
+including active, pending, reversed, date, amount, and linked entries. Phase 4
+persists that inventory in `CashOpeningReview`; it does not convert a signed
+negative opening into a cash lot because lots are strictly positive.
 
 For each active `TO_PAY` row, an Owner must establish which case applies:
 
