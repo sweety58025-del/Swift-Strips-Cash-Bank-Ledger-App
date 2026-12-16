@@ -1,9 +1,9 @@
 # Swift Cash Ledger: two-way tracking design
 
-Status: approved design for staged implementation. Phase 3 implements G6–G11;
-phase 4 adds the shadow schema and guarded backfill. Legacy tables remain the
-balance source of truth. No production database, seed, or deployment is part of
-this work.
+Status: approved design and first-release operating plan. Phase 3 implements
+G6–G11; phase 4 adds the shadow schema and guarded backfill; phase 5/6 adds
+source-traced Home and Office cash writes and screens. No production database,
+seed, or deployment is part of this work.
 
 ## 1. Decisions and accounting invariants
 
@@ -38,8 +38,9 @@ this work.
 |---|---|---|
 | Before phase 4 | Existing posted records: `BankTransfer`, `CashReceipt`, `VendorLedgerEntry`, `CustodyEntry`, acknowledged `CashDistribution`, and active openings. Current split calculations are known to disagree and are not treated as a unified ledger. | No parallel writes. |
 | Phase 3 (G6–G11) | Same existing tables, plus append-only counter-entries created only after an Owner-approved reversal. | Reversal request/decision rows are workflow records, not balance entries. |
-| Phase 4 shadow backfill | Existing tables remain the sole source used for user-visible balances. New lots, movement rows, and matches are shadow data. | Each transaction that dual-writes legacy and new representations does so in one database transaction. A reconciliation service compares both representations and blocks cutover on any unexplained difference. |
-| Phase 5+ cutover | New `CashLot`/`CashMovement`/`MovementLot` and `BankEntry` records, read through the shared ledger projection, become the sole balance source. | Legacy tables are compatibility projections/read-only history, never an independent balance source. Reconciliation remains available until the staging trial is accepted. |
+| Phase 4 shadow backfill | Existing tables remain the balance source for all user-visible screens. New lots, movements, and matches are shadow data. | Backfill compares each mapped account and blocks on unexplained differences or unresolved `TO_PAY` openings. |
+| Phase 5/6 Home and Office release | `CashLot`/`CashMovement`/`MovementLot` are the source for the Home and Office statements and running balances. Other screens retain their existing legacy projections until a separately approved cutover. | Each affected legacy and shadow write commits in one transaction. Reconciliation compares the affected custody accounts and Cash Pool before commit; a mismatch aborts the write. Never add old and new representations together. |
+| Later full cutover | A separately approved shared ledger projection becomes the sole source for every cash balance and screen. | Legacy tables become compatibility history. Reconciliation remains available until a restored-copy and staging trial is accepted. |
 
 No phase may expose totals by adding both the old and new representations.
 
@@ -221,7 +222,21 @@ transactional service, a closed-day check, appropriate row/advisory locks, and
 an audit event. Accounts may record money and request reversals; Owner approves
 or rejects reversals and close adjustments; CEO can read/export only.
 
-Target API (phase 3 implements only routes needed for G6–G11):
+First-release routes (phase 5/6):
+
+- `GET /cash-ledger/accounts` and
+  `GET /cash-ledger/accounts/:id/entries` provide Home/Office balances,
+  date-filtered statements, source lots, running balance, and in-transit cash.
+- `POST /cash-movements/:id/returns` records a partial or complete return
+  against the original payment and restores its lots in reverse payment order.
+- `/custody/transfers/:id/acknowledge|reject` and
+  `/distributions/:id/acknowledge|reject` receive or return in-transit cash;
+  rejection restores the original lots.
+- `GET /approvals/reversals` and `POST /reversals/:id/approve|reject` provide
+  the Owner's on-screen reversal decision queue. A request alone changes no
+  balance.
+
+The following target routes remain deferred:
 
 - `POST /cash-movements`, `POST /cash-movements/:id/acknowledge`,
   `POST /cash-movements/:id/reject`, `POST /cash-movements/:id/returns`
@@ -234,7 +249,16 @@ Target API (phase 3 implements only routes needed for G6–G11):
 - `GET /day-close`, `POST /day-close/count`, `POST /day-close/:id/approve`,
   `POST /day-close/:id/adjustments`, and reconciliation/export endpoints.
 
-Screens:
+First-release screens:
+
+- Home Custody and Office Cash Box statements: opening before the filter,
+  dated source-traced entries, running/closing balance, in-transit total,
+  return actions, transfer actions, CSV and print. A proven Exchange link may
+  display its UTR; otherwise the row says `UTR not linked` or `unattributed`.
+- Owner Approvals: approve or reject a requested reversal with an explicit
+  rejection reason. Non-Owners cannot decide requests.
+
+Deferred screens:
 
 - Record Money: event type, source/destination, date, purpose, proof, balance
   before/after, chosen lots, and in-transit state.
@@ -250,11 +274,19 @@ as placeholders after their phase is approved.
 
 ### Deferred gap assignments
 
-- **Phase 6 — Reconciliation and Evidence:** G12 day-close count, difference,
+- **Phase 7 — Reconciliation and Evidence:** G12 day-close count, difference,
   Owner approval and lock; G13 proof attachment and viewing. Phase 4 may add
   their storage tables, but it does not add their API routes or UI.
 - Phase 4 is shadow data only: it does not switch balance reads or writes to
   the new tables.
+- Phase 5/6 is limited to Home and Office cash: all money paths that affect
+  those accounts dual-write the legacy and lot representations atomically;
+  the Home/Office statement reads the lot ledger. The dashboard and other
+  ledgers are not switched in this release. Affected account and Cash Pool
+  reconciliation must pass inside each write transaction.
+- G1 source-lot movement and G5 payment-linked partial returns are required in
+  this release. G2, G3, G4, G12, and G13 remain deferred; G12 and G13 are
+  assigned to Phase 7 — Reconciliation and Evidence.
 
 ## 5. Existing `TO_PAY` cash openings
 
@@ -305,6 +337,41 @@ to the new account balance before cutover.
    No destructive down migration is permitted without a separately approved,
    proven rollback.
 
+### Phase 5/6 Home and Office deployment sequence
+
+1. Rehearse on a restored, isolated copy and prove the restore before testing.
+   Never point these steps at production.
+2. Pause writes, apply pending schema migrations, and regenerate the Prisma
+   client. Keep all existing closed-day checks enabled.
+3. Before enabling dual-write code, run
+   `npm run db:backfill:cash-ledger` with `DATABASE_URL` set to the isolated
+   copy. This command is a catch-up as well as an initial backfill only while
+   every pre-existing `CashMovement` is a deterministic backfill movement.
+   It replays the legacy snapshot and catches legacy-only rows added since the
+   prior backfill. Do not run it after phase 5 has created live movements; it
+   refuses mixed live/backfill state rather than guessing how to merge it.
+4. Inspect every `CashLedgerBackfillCheck`. Proceed only when the Home, Office,
+   and Cash Pool rows are `MATCHED` with zero difference. A `BLOCKED` `TO_PAY`
+   row is unresolved: it has no cash lot and prevents that account from being
+   released. Do not force it to zero or reinterpret it as spendable money.
+5. Deploy the phase 5 API while writes remain paused. Verify Home/Office and
+   Cash Pool legacy-to-shadow reconciliation, then resume writes. Each write
+   now records both representations in one transaction; the Home/Office
+   statements read the shadow lot projection. The rest of the application
+   continues to use its pre-release balance projections.
+6. Roll back by pausing writes and restoring the previous application version;
+   keep all new tables and rows. Phase 5 dual-writes the legacy records in the
+   same transaction, so the prior version can resume from the legacy side.
+   Reconcile the retained shadow rows before any later retry. Never drop the
+   new tables or reverse an applied migration as a rollback shortcut.
+
+An isolated catch-up rehearsal used a positive Home opening, a legacy-only
+outflow added after the initial backfill, and a second run. The resulting Home
+legacy and shadow balances matched. A separate synthetic active `TO_PAY`
+opening was retained in `CashOpeningReview` and reported `BLOCKED` with no
+negative lot. This rehearsal is not a production-data rehearsal or backup
+restore test.
+
 Keep the vendor encryption key and hash salt unchanged throughout backup,
 restore, migration, and deployment.
 
@@ -316,8 +383,13 @@ restore, migration, and deployment.
 - Phase 3: G6–G11 only (dependent-safe approved reversals, later-date
   non-negative validation, shared closed-day checks, global duplicate UTR
   protection, approval/rejection workflow, and reversal of supported movements).
-- Phase 4 onward: lot schema/backfill, single write service, remaining APIs and
-  screens, and release/trial. Not part of phase 3.
+- Phase 4: lot schema/backfill; legacy remains the general balance source.
+- Phase 5/6 first release: Home and Office dual writes, source-lot statements,
+  returns, in-transit decisions, and Owner reversal decisions. G1 and G5 are
+  tested; G2/G3/G4/G12/G13 are retained as expected failures with deferral
+  reasons.
+- Later work: remaining API/screens and full ledger cutover; then a restored
+  production-copy rehearsal and staging trial. Neither is authorized here.
 
 Use local PostgreSQL for API and migration tests. Add focused tests for partial
 and excess receipts, multiple vendors, later-date backdating, closed days,
