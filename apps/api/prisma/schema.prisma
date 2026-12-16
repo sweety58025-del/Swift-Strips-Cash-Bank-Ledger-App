@@ -313,10 +313,15 @@ model CustodyEntry {
   amountPaise  BigInt
   reason       String
   linkedRecord String?
+  counterparty String?
+  purpose      String?
+  note         String?
   date         DateTime       @default(now())
   createdAt    DateTime       @default(now())
   updatedAt    DateTime       @updatedAt
   custody      CustodyAccount @relation(fields: [custodyId], references: [id])
+
+  @@index([linkedRecord])
 }
 
 model VendorLedgerEntry {

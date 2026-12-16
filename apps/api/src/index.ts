@@ -4,7 +4,7 @@ import cors from "cors";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";
 import bcrypt from "bcryptjs";
-import jwt from "jsonwebtoken";
+import jwt, { JsonWebTokenError } from "jsonwebtoken";
 import { generateSecret, generateURI, verify } from "otplib";
 import pg from "pg";
 import { z } from "zod";
@@ -140,11 +140,12 @@ function requireRole(...roles: Role[]) {
   };
 }
 
-async function audit(userId: string | undefined, action: string, entity: string, entityId: string | undefined, beforeJson: unknown = null, afterJson: unknown = null, ip?: string) {
-  await pool.query(
+async function audit(userId: string | undefined, action: string, entity: string, entityId: string | undefined, beforeJson: unknown = null, afterJson: unknown = null, ip?: string, client?: pg.PoolClient) {
+  const db = client ?? pool;
+  await db.query(
     `INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","beforeJson","afterJson","ip","timestamp")
      VALUES (gen_random_uuid()::text,$1,$2,$3,$4,$5,$6,$7,CURRENT_TIMESTAMP)`,
-    [userId ?? null, action, entity, entityId ?? null, beforeJson ? JSON.stringify(beforeJson) : null, afterJson ? JSON.stringify(afterJson) : null, ip ?? null],
+    [userId ?? null, action, entity, entityId ?? null, beforeJson == null ? null : JSON.stringify(beforeJson), afterJson == null ? null : JSON.stringify(afterJson), ip ?? null],
   );
 }
 
@@ -198,16 +199,20 @@ app.post("/auth/totp", async (req, res) => {
   if (lockedFor > 0) return res.status(429).json({ error: "Too many attempts. Try again later.", retryAfterSeconds: lockedFor });
   const result = await pool.query(`SELECT "totpSecret","totpEnabled","active","role","email" FROM "User" WHERE "id"=$1`, [payload.id]);
   const user = result.rows[0];
-  if (!user?.active || !user.totpEnabled || user.role !== payload.role || user.email !== payload.email) return res.status(401).json({ error: "Invalid TOTP code" });
+  if (!user?.active || !user.totpEnabled || user.role !== payload.role || user.email !== payload.email) {
+    await audit(payload.id, "FAILED_TOTP_LOGIN", "User", payload.id, null, { reason: "invalid_account_state" }, req.ip);
+    return res.status(401).json({ error: "Invalid TOTP code" });
+  }
   const resultTotp = await verify({ secret: user.totpSecret, token: parsed.data.code });
   if (!resultTotp.valid) {
     const { retryAfterSeconds, attemptsRemaining } = await recordAuthFailure(attemptKey);
+    await audit(payload.id, "FAILED_TOTP_LOGIN", "User", payload.id, null, { reason: "invalid_code" }, req.ip);
     if (retryAfterSeconds > 0) return res.status(429).json({ error: "Too many attempts. Try again later.", retryAfterSeconds });
     return res.status(401).json({ error: "Invalid TOTP code", attemptsRemaining });
   }
   await clearAuthFailures(attemptKey);
-  issueSession(res, { id: payload.id, role: payload.role, email: payload.email });
   await audit(payload.id, "TOTP_LOGIN", "User", payload.id, null, null, req.ip);
+  issueSession(res, { id: payload.id, role: payload.role, email: payload.email });
   res.json({ authenticated: true, role: payload.role });
 });
 
@@ -221,22 +226,39 @@ app.post("/auth/recovery", async (req, res) => {
   if (lockedFor > 0) return res.status(429).json({ error: "Too many attempts. Try again later.", retryAfterSeconds: lockedFor });
   const account = await pool.query(`SELECT "role","email","active","totpEnabled" FROM "User" WHERE "id"=$1`, [payload.id]);
   if (!account.rows[0]?.active || !account.rows[0]?.totpEnabled || account.rows[0].role !== payload.role || account.rows[0].email !== payload.email) {
+    await audit(payload.id, "FAILED_RECOVERY_LOGIN", "User", payload.id, null, { reason: "invalid_account_state" }, req.ip);
     return res.status(401).json({ error: "Invalid recovery code" });
   }
   const codeHash = recoveryCodeHash(payload.id, parsed.data.code);
-  const used = await pool.query(
-    `UPDATE "AuthRecoveryCode" SET "usedAt"=CURRENT_TIMESTAMP
-     WHERE "userId"=$1 AND "codeHash"=$2 AND "usedAt" IS NULL RETURNING "id"`,
-    [payload.id, codeHash],
-  );
+  const client = await pool.connect();
+  let used: pg.QueryResult;
+  try {
+    await client.query("BEGIN");
+    used = await client.query(
+      `UPDATE "AuthRecoveryCode" SET "usedAt"=CURRENT_TIMESTAMP
+       WHERE "userId"=$1 AND "codeHash"=$2 AND "usedAt" IS NULL RETURNING "id"`,
+      [payload.id, codeHash],
+    );
+    if (used.rowCount) {
+      await audit(payload.id, "RECOVERY_CODE_LOGIN", "User", payload.id, null, null, req.ip, client);
+      await client.query("COMMIT");
+    } else {
+      await client.query("ROLLBACK");
+    }
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
   if (!used.rowCount) {
     const { retryAfterSeconds, attemptsRemaining } = await recordAuthFailure(attemptKey);
+    await audit(payload.id, "FAILED_RECOVERY_LOGIN", "User", payload.id, null, { reason: "invalid_code" }, req.ip);
     if (retryAfterSeconds > 0) return res.status(429).json({ error: "Too many attempts. Try again later.", retryAfterSeconds });
     return res.status(401).json({ error: "Invalid recovery code", attemptsRemaining });
   }
   await clearAuthFailures(attemptKey);
   issueSession(res, { id: payload.id, role: account.rows[0].role, email: account.rows[0].email });
-  await audit(payload.id, "RECOVERY_CODE_LOGIN", "User", payload.id, null, null, req.ip);
   res.json({ authenticated: true });
 });
 
@@ -266,8 +288,18 @@ app.post("/auth/totp/setup", async (req, res) => {
   const secret = generateSecret();
   const uri = generateURI({ issuer: "Swift Cash Ledger", label: userEmail ?? "user", secret });
   const qrCode = await QRCode.toDataURL(uri, { margin: 1, width: 240 });
-  await pool.query(`UPDATE "User" SET "totpSecret"=$1,"totpEnabled"=false,"updatedAt"=CURRENT_TIMESTAMP WHERE "id"=$2`, [secret, userId]);
-  await audit(userId, "TOTP_SETUP_STARTED", "User", userId);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`UPDATE "User" SET "totpSecret"=$1,"totpEnabled"=false,"updatedAt"=CURRENT_TIMESTAMP WHERE "id"=$2`, [secret, userId]);
+    await audit(userId, "TOTP_SETUP_STARTED", "User", userId, null, { setupStarted: true }, req.ip, client);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
   res.setHeader("Cache-Control", "no-store");
   res.json({ secret, uri, qrCode });
 });
@@ -314,6 +346,7 @@ app.post("/auth/totp/enable", async (req, res) => {
     for (const code of recoveryCodes) {
       await client.query(`INSERT INTO "AuthRecoveryCode" ("id","userId","codeHash","createdAt") VALUES ($1,$2,$3,CURRENT_TIMESTAMP)`, [`recovery-${randomUUID()}`, userId, recoveryCodeHash(userId, code)]);
     }
+    await audit(userId, "TOTP_ENABLED", "User", userId, { totpEnabled: false }, { totpEnabled: true, recoveryCodesGenerated: recoveryCodes.length }, req.ip, client);
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");
@@ -322,7 +355,6 @@ app.post("/auth/totp/enable", async (req, res) => {
     client.release();
   }
   issueSession(res, { id: userId, role: userRole, email: userEmail });
-  await audit(userId, "TOTP_ENABLED", "User", userId);
   res.setHeader("Cache-Control", "no-store");
   res.json({ enabled: true, authenticated: true, recoveryCodes });
 });
@@ -330,16 +362,31 @@ app.post("/auth/totp/enable", async (req, res) => {
 app.post("/auth/password-reset-request", async (req, res) => {
   const parsed = z.object({ email: z.string().email() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
-  await pool.query(
-    `INSERT INTO "AuthPasswordResetRequest" ("id","email","requestedAt")
-     SELECT $1,"email",CURRENT_TIMESTAMP FROM "User"
-     WHERE LOWER("email")=$2 AND "active"=true
-       AND NOT EXISTS (
-         SELECT 1 FROM "AuthPasswordResetRequest"
-         WHERE LOWER("email")=$2 AND "requestedAt">CURRENT_TIMESTAMP-INTERVAL '24 hours'
-       )`,
-    [`reset-${randomUUID()}`, parsed.data.email.toLowerCase()],
-  );
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const requestId = `reset-${randomUUID()}`;
+    const created = await client.query(
+      `INSERT INTO "AuthPasswordResetRequest" ("id","email","requestedAt")
+       SELECT $1,"email",CURRENT_TIMESTAMP FROM "User"
+       WHERE LOWER("email")=$2 AND "active"=true
+         AND NOT EXISTS (
+           SELECT 1 FROM "AuthPasswordResetRequest"
+           WHERE LOWER("email")=$2 AND "requestedAt">CURRENT_TIMESTAMP-INTERVAL '24 hours'
+         )
+       RETURNING "id"`,
+      [requestId, parsed.data.email.toLowerCase()],
+    );
+    if (created.rowCount) {
+      await audit(undefined, "REQUEST_PASSWORD_RESET", "AuthPasswordResetRequest", requestId, null, { accepted: true }, req.ip, client);
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
   res.setHeader("Cache-Control", "no-store");
   res.status(202).json({ accepted: true });
 });
@@ -362,6 +409,7 @@ app.post("/auth/password/change", requireRole("OWNER", "CEO", "ACCOUNTS"), async
   if (lockedFor > 0) return res.status(429).json({ error: "Too many attempts. Try again later.", retryAfterSeconds: lockedFor });
   if (!await bcrypt.compare(parsed.data.currentPassword, account.passwordHash)) {
     const { retryAfterSeconds, attemptsRemaining } = await recordAuthFailure(attemptKey);
+    await audit(account.id, "FAILED_PASSWORD_CHANGE", "User", account.id, null, { reason: "invalid_current_password" }, req.ip);
     if (retryAfterSeconds > 0) return res.status(429).json({ error: "Too many attempts. Try again later.", retryAfterSeconds });
     return res.status(401).json({ error: "Current password is incorrect", attemptsRemaining });
   }
@@ -548,17 +596,41 @@ app.get("/admin/password-reset-requests", requireRole("OWNER"), async (_req, res
 
 app.post("/admin/password-reset-requests/:id/handled", requireRole("OWNER"), async (req, res) => {
   const requestId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-  const result = await pool.query(
-    `UPDATE "AuthPasswordResetRequest" SET "handledAt"=CURRENT_TIMESTAMP,"handledById"=$1
-     WHERE "id"=$2 AND "handledAt" IS NULL RETURNING "id"`,
-    [req.user?.id, requestId],
-  );
-  if (!result.rowCount) return res.status(404).json({ error: "Reset request not found" });
-  await audit(req.user?.id, "HANDLE_PASSWORD_RESET_REQUEST", "AuthPasswordResetRequest", requestId, null, null, req.ip);
-  res.json({ handled: true, id: requestId });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query(
+      `UPDATE "AuthPasswordResetRequest" SET "handledAt"=CURRENT_TIMESTAMP,"handledById"=$1
+       WHERE "id"=$2 AND "handledAt" IS NULL RETURNING "id"`,
+      [req.user?.id, requestId],
+    );
+    if (!result.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Reset request not found" });
+    }
+    await audit(req.user?.id, "HANDLE_PASSWORD_RESET_REQUEST", "AuthPasswordResetRequest", requestId, { handled: false }, { handled: true }, req.ip, client);
+    await client.query("COMMIT");
+    res.json({ handled: true, id: requestId });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 });
 
-app.post("/auth/logout", (_req, res) => {
+app.post("/auth/logout", async (req, res) => {
+  const token = req.cookies?.access_token;
+  if (token) {
+    try {
+      const payload = jwt.verify(token, process.env.JWT_ACCESS_SECRET ?? "development-access-secret-at-least-32") as Express.Request["user"] & { tokenType?: string; scope?: string };
+      if (!payload.scope && (!payload.tokenType || payload.tokenType === "access")) {
+        await audit(payload.id, "LOGOUT", "User", payload.id, null, null, req.ip);
+      }
+    } catch (error) {
+      if (!(error instanceof JsonWebTokenError)) throw error;
+    }
+  }
   res.clearCookie("access_token");
   res.json({ authenticated: false });
 });
@@ -699,10 +771,12 @@ app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (re
   const backdatedEntries = BigInt((await pool.query(`SELECT (SELECT COUNT(*) FROM "BankTransfer" WHERE "date"::date < CURRENT_DATE AND "isReversal"=false) + (SELECT COUNT(*) FROM "CashReceipt" WHERE "date"::date < CURRENT_DATE AND "isReversal"=false) AS count`)).rows[0].count);
   const dayNotClosed = BigInt((await pool.query(`SELECT CASE WHEN EXISTS(SELECT 1 FROM "DayClose" WHERE "date"::date=CURRENT_DATE AND "status"='APPROVED') THEN 0 ELSE 1 END AS count`)).rows[0].count);
   const activity = (await pool.query(`
-    SELECT "id","action","entity","entityId","timestamp" FROM "AuditLog"
-    WHERE ($1::date IS NULL OR "timestamp">=$1::date)
-      AND ($2::date IS NULL OR "timestamp"<$2::date+INTERVAL '1 day')
-    ORDER BY "timestamp" DESC LIMIT 8
+    SELECT a."id",a."action",a."entity",a."entityId",a."timestamp",
+      u."name" AS "actorName",u."email" AS "actorEmail"
+    FROM "AuditLog" a LEFT JOIN "User" u ON u."id"=a."userId"
+    WHERE ($1::date IS NULL OR a."timestamp">=$1::date)
+      AND ($2::date IS NULL OR a."timestamp"<$2::date+INTERVAL '1 day')
+    ORDER BY a."timestamp" DESC LIMIT 8
   `, dateParams)).rows;
   const oldestPendingDays = positions.reduce((oldest, vendor) => Math.max(oldest, vendor.pendingDays), 0);
   res.json({
@@ -720,6 +794,67 @@ app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (re
     trends,
     cashDestinations: custodyResult.rows.map((row) => ({ name: row.name, balancePaise: BigInt(row.balance).toString() })),
     recentExchanges,
+  });
+});
+
+const auditQuerySchema = z.object({
+  from: z.string().refine(isValidDateInput, "Invalid start date").optional(),
+  to: z.string().refine(isValidDateInput, "Invalid end date").optional(),
+  action: z.string().trim().max(80).optional(),
+  entity: z.string().trim().max(80).optional(),
+  search: z.string().trim().max(120).optional(),
+  page: z.coerce.number().int().min(1).max(1_000_000).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(25),
+}).refine((value) => !value.from || !value.to || value.from <= value.to, {
+  message: "Start date must not be after end date",
+});
+
+app.get("/audit", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
+  const parsed = auditQuerySchema.safeParse(req.query);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+
+  const conditions: string[] = [];
+  const values: unknown[] = [];
+  const addCondition = (condition: (parameter: string) => string, value: unknown) => {
+    values.push(value);
+    conditions.push(condition(`$${values.length}`));
+  };
+  if (parsed.data.from) addCondition((parameter) => `a."timestamp">=${parameter}::date`, parsed.data.from);
+  if (parsed.data.to) addCondition((parameter) => `a."timestamp"<${parameter}::date+INTERVAL '1 day'`, parsed.data.to);
+  if (parsed.data.action) addCondition((parameter) => `a."action"=${parameter}`, parsed.data.action);
+  if (parsed.data.entity) addCondition((parameter) => `a."entity"=${parameter}`, parsed.data.entity);
+  if (parsed.data.search) {
+    addCondition((parameter) => `(a."action" ILIKE ${parameter} OR a."entity" ILIKE ${parameter} OR COALESCE(a."entityId",'') ILIKE ${parameter} OR COALESCE(u."name",'') ILIKE ${parameter} OR COALESCE(u."email",'') ILIKE ${parameter} OR COALESCE(a."beforeJson",'') ILIKE ${parameter} OR COALESCE(a."afterJson",'') ILIKE ${parameter})`, `%${parsed.data.search}%`);
+  }
+  const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+  const totalResult = await pool.query(
+    `SELECT COUNT(*) AS total FROM "AuditLog" a LEFT JOIN "User" u ON u."id"=a."userId" ${where}`,
+    values,
+  );
+  const pageValues = [...values, parsed.data.pageSize, (parsed.data.page - 1) * parsed.data.pageSize];
+  const items = await pool.query(`
+    SELECT a."id",a."action",a."entity",a."entityId",a."beforeJson",a."afterJson",a."ip",a."timestamp",
+      a."userId",u."name" AS "actorName",u."email" AS "actorEmail",u."role" AS "actorRole"
+    FROM "AuditLog" a LEFT JOIN "User" u ON u."id"=a."userId"
+    ${where}
+    ORDER BY a."timestamp" DESC,a."id" DESC
+    LIMIT $${values.length + 1} OFFSET $${values.length + 2}
+  `, pageValues);
+  const [actions, entities] = await Promise.all([
+    pool.query(`SELECT DISTINCT "action" FROM "AuditLog" ORDER BY "action"`),
+    pool.query(`SELECT DISTINCT "entity" FROM "AuditLog" ORDER BY "entity"`),
+  ]);
+  const total = Number(totalResult.rows[0].total);
+  res.json({
+    items: items.rows,
+    page: parsed.data.page,
+    pageSize: parsed.data.pageSize,
+    total,
+    totalPages: Math.ceil(total / parsed.data.pageSize),
+    filters: {
+      actions: actions.rows.map((row) => row.action),
+      entities: entities.rows.map((row) => row.entity),
+    },
   });
 });
 
@@ -812,14 +947,17 @@ app.post("/vendors", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
         [`vendor-bank-${randomUUID()}`, id, data.bankName, encryptedAccount, accountHash, data.accountNo.slice(-4), data.ifsc],
       );
     }
+    let openingBalanceId: string | undefined;
+    let openingState: string | undefined;
     if (data.opening && data.opening.amountPaise > 0) {
-      const openingState = await requiresOpeningApproval(client, data.opening.asOfDate, data.opening.amountPaise)
+      openingState = await requiresOpeningApproval(client, data.opening.asOfDate, data.opening.amountPaise)
         ? "PENDING_APPROVAL"
         : "ACTIVE";
+      openingBalanceId = `opening-${randomUUID()}`;
       await client.query(
         `INSERT INTO "OpeningBalance" ("id","vendorId","direction","amountPaise","asOfDate","note","state","createdById","idempotencyKey","createdAt")
          VALUES ($1,$2,$3,$4,$5::date,$6,$7::"OpeningBalanceState",$8,$9,CURRENT_TIMESTAMP)`,
-        [`opening-${randomUUID()}`, id, data.opening.direction, data.opening.amountPaise.toString(), data.opening.asOfDate, data.opening.note ?? null, openingState, req.user?.id ?? null, `${data.idempotencyKey}:opening`],
+        [openingBalanceId, id, data.opening.direction, data.opening.amountPaise.toString(), data.opening.asOfDate, data.opening.note ?? null, openingState, req.user?.id ?? null, `${data.idempotencyKey}:opening`],
       );
     }
     await client.query(
@@ -827,6 +965,16 @@ app.post("/vendors", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
        VALUES (gen_random_uuid()::text,$1,'CREATE_VENDOR','Vendor',$2,$3,$4,CURRENT_TIMESTAMP)`,
       [req.user?.id ?? null, id, JSON.stringify({ name: data.name, phone: data.phone || null, bankName: data.bankName || null }), req.ip ?? null],
     );
+    if (openingBalanceId && data.opening && openingState) {
+      await audit(req.user?.id, "CREATE_OPENING_BALANCE", "OpeningBalance", openingBalanceId, null, {
+        vendorId: id,
+        direction: data.opening.direction,
+        amountPaise: data.opening.amountPaise,
+        asOfDate: data.opening.asOfDate,
+        note: data.opening.note ?? null,
+        state: openingState,
+      }, req.ip, client);
+    }
     await client.query("COMMIT");
     res.status(201).json({ id, maskedAccountNo: data.accountNo ? `••••${data.accountNo.slice(-4)}` : null });
   } catch (error: any) {
@@ -852,7 +1000,7 @@ app.post("/vendors/:id/bank-details", requireRole("OWNER", "ACCOUNTS"), async (r
     const vendor = await client.query(`SELECT "id" FROM "Vendor" WHERE "id"=$1 FOR UPDATE`, [req.params.id]);
     if (!vendor.rowCount) throw new Error("Vendor not found");
     const current = await client.query(`
-      SELECT "id","accountNoEncrypted","accountNoHash","accountNoLast4"
+      SELECT "id","accountNoEncrypted","accountNoHash","accountNoLast4","bankName","ifsc"
       FROM "VendorBankAccount" WHERE "vendorId"=$1
       ORDER BY "isDefault" DESC,"active" DESC,"createdAt" LIMIT 1 FOR UPDATE
     `, [req.params.id]);
@@ -891,10 +1039,11 @@ app.post("/vendors/:id/bank-details", requireRole("OWNER", "ACCOUNTS"), async (r
       `, [accountId, req.params.id, data.bankName, accountNoEncrypted, accountNoHash, accountNoLast4, data.ifsc]);
     }
     await client.query(`
-      INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","afterJson","ip","timestamp")
-      VALUES (gen_random_uuid()::text,$1,'UPDATE_VENDOR_BANK_DETAILS','VendorBankAccount',$2,$3,$4,CURRENT_TIMESTAMP)
+      INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","beforeJson","afterJson","ip","timestamp")
+      VALUES (gen_random_uuid()::text,$1,'UPDATE_VENDOR_BANK_DETAILS','VendorBankAccount',$2,$3,$4,$5,CURRENT_TIMESTAMP)
     `, [
       req.user?.id ?? null, accountId,
+      JSON.stringify(current.rowCount ? { bankName: current.rows[0].bankName, accountNoLast4: current.rows[0].accountNoLast4, ifsc: current.rows[0].ifsc } : null),
       JSON.stringify({ vendorId: req.params.id, bankHolder: data.bankHolder || null, bankName: data.bankName, accountNoLast4, ifsc: data.ifsc }),
       req.ip ?? null,
     ]);
@@ -989,7 +1138,14 @@ app.post("/vendors/:id/opening-balance", requireRole("OWNER", "ACCOUNTS"), async
     await client.query(
       `INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","beforeJson","afterJson","ip","timestamp")
        VALUES (gen_random_uuid()::text,$1,'SET_OPENING_BALANCE','OpeningBalance',$2,$3,$4,$5,CURRENT_TIMESTAMP)`,
-      [req.user?.id ?? null, openingId, JSON.stringify(old ?? null), JSON.stringify({ direction: parsed.data.direction, amountPaise: parsed.data.amountPaise, asOfDate: parsed.data.asOfDate, state: pending ? "PENDING_APPROVAL" : "ACTIVE" }), req.ip ?? null],
+      [req.user?.id ?? null, openingId, JSON.stringify(old ?? null), JSON.stringify({
+        vendorId,
+        direction: parsed.data.direction,
+        amountPaise: parsed.data.amountPaise,
+        asOfDate: parsed.data.asOfDate,
+        note: parsed.data.note ?? null,
+        state: pending ? "PENDING_APPROVAL" : "ACTIVE",
+      }), req.ip ?? null],
     );
     await client.query("COMMIT");
     res.status(pending ? 202 : 200).json({ id: openingId, state: pending ? "PENDING_APPROVAL" : "ACTIVE" });
@@ -1005,20 +1161,75 @@ app.post("/opening-balances/:id/reverse", requireRole("OWNER", "ACCOUNTS"), asyn
   const parsed = z.object({ idempotencyKey: z.string().uuid(), reason: z.string().optional() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const openingId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-  const result = await pool.query(`UPDATE "OpeningBalance" SET "state"='REVERSED' WHERE "id"=$1 AND "state"!='REVERSED' RETURNING *`, [openingId]);
-  if (!result.rowCount) return res.status(404).json({ error: "Opening balance not found or already reversed" });
-  await audit(req.user?.id, "REVERSE_OPENING_BALANCE", "OpeningBalance", openingId, { state: "ACTIVE" }, { state: "REVERSED", reason: parsed.data.reason ?? null }, req.ip);
-  res.json({ id: req.params.id, state: "REVERSED" });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const current = await client.query(
+      `SELECT "state","amountPaise","direction","asOfDate","vendorId","custodyId"
+       FROM "OpeningBalance" WHERE "id"=$1 FOR UPDATE`,
+      [openingId],
+    );
+    if (!current.rowCount || current.rows[0].state === "REVERSED") {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Opening balance not found or already reversed" });
+    }
+    const result = await client.query(`UPDATE "OpeningBalance" SET "state"='REVERSED' WHERE "id"=$1 AND "state"!='REVERSED' RETURNING "state"`, [openingId]);
+    if (!result.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Opening balance not found or already reversed" });
+    }
+    await audit(req.user?.id, "REVERSE_OPENING_BALANCE", "OpeningBalance", openingId, {
+      state: current.rows[0].state,
+      amountPaise: String(current.rows[0].amountPaise),
+      direction: current.rows[0].direction,
+      asOfDate: current.rows[0].asOfDate,
+      vendorId: current.rows[0].vendorId,
+      custodyId: current.rows[0].custodyId,
+    }, {
+      state: "REVERSED",
+      reason: parsed.data.reason ?? null,
+    }, req.ip, client);
+    await client.query("COMMIT");
+    res.json({ id: openingId, state: "REVERSED" });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 });
 
 app.post("/opening-balances/:id/approve", requireRole("OWNER"), async (req, res) => {
   const parsed = z.object({ idempotencyKey: z.string().uuid() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const openingId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-  const result = await pool.query(`UPDATE "OpeningBalance" SET "state"='ACTIVE',"approvedById"=$2 WHERE "id"=$1 AND "state"='PENDING_APPROVAL' RETURNING *`, [openingId, req.user?.id]);
-  if (!result.rowCount) return res.status(404).json({ error: "Pending opening balance not found" });
-  await audit(req.user?.id, "APPROVE_OPENING_BALANCE", "OpeningBalance", openingId, { state: "PENDING_APPROVAL" }, { state: "ACTIVE" }, req.ip);
-  res.json({ id: req.params.id, state: "ACTIVE" });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query(`UPDATE "OpeningBalance" SET "state"='ACTIVE',"approvedById"=$2 WHERE "id"=$1 AND "state"='PENDING_APPROVAL' RETURNING "state","amountPaise","direction","asOfDate","vendorId","custodyId","approvedById"`, [openingId, req.user?.id]);
+    if (!result.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Pending opening balance not found" });
+    }
+    await audit(req.user?.id, "APPROVE_OPENING_BALANCE", "OpeningBalance", openingId, {
+      state: "PENDING_APPROVAL",
+      amountPaise: String(result.rows[0].amountPaise),
+      direction: result.rows[0].direction,
+      asOfDate: result.rows[0].asOfDate,
+      vendorId: result.rows[0].vendorId,
+      custodyId: result.rows[0].custodyId,
+    }, {
+      state: "ACTIVE",
+      approvedById: result.rows[0].approvedById,
+    }, req.ip, client);
+    await client.query("COMMIT");
+    res.json({ id: openingId, state: "ACTIVE" });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 });
 
 app.get("/vendors/:id/ledger", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
@@ -1111,8 +1322,8 @@ app.post("/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
     const id = `transfer-${randomUUID()}`;
     await client.query(`INSERT INTO "BankTransfer" ("id","vendorId","vendorBankAccountId","bankAccountId","userId","date","amountPaise","utr","purpose","invoiceNo","state","idempotencyKey","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'POSTED',$11,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
       [id, parsed.data.vendorId, vendor.rows[0].vendorBankAccountId ?? null, parsed.data.bankAccountId ?? null, req.user?.id ?? "seed-owner", parsed.data.date, parsed.data.amountPaise, parsed.data.utr, parsed.data.purpose, parsed.data.invoiceNo ?? null, parsed.data.idempotencyKey]);
+    await audit(req.user?.id, "CREATE_TRANSFER", "BankTransfer", id, null, parsed.data, req.ip, client);
     await client.query("COMMIT");
-    await audit(req.user?.id, "CREATE_TRANSFER", "BankTransfer", id, null, parsed.data, req.ip);
     res.status(201).json({ id });
   } catch (error: any) {
     await client.query("ROLLBACK");
@@ -1120,7 +1331,23 @@ app.post("/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   } finally { client.release(); }
 });
 
-const receiptSchema = z.object({ vendorId: z.string(), date: z.string(), amountPaise: z.number().int().positive(), receivedBy: z.string().min(1), purpose: z.string().min(1), idempotencyKey: z.string().uuid(), distributions: z.array(z.object({ custodyId: z.string(), amountPaise: z.number().int().positive(), handedTo: z.string().min(1) })).optional() });
+const receiptSchema = z.object({
+  vendorId: z.string(),
+  date: z.string().refine(isValidDateInput, "Invalid date"),
+  amountPaise: z.number().int().positive(),
+  receivedBy: z.string().min(1),
+  purpose: z.string().min(1),
+  idempotencyKey: z.string().uuid(),
+  distributions: z.array(z.object({
+    custodyId: z.string(),
+    amountPaise: z.number().int().positive(),
+    handedTo: z.string().min(1),
+  })).optional(),
+}).refine(
+  (receipt) => !receipt.distributions
+    || new Set(receipt.distributions.map((distribution) => distribution.custodyId)).size === receipt.distributions.length,
+  "Each custody account may appear only once",
+);
 app.post("/receipts", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   const parsed = receiptSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
@@ -1131,6 +1358,14 @@ app.post("/receipts", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    const custodyIds = parsed.data.distributions?.map((distribution) => distribution.custodyId) ?? [];
+    if (custodyIds.length) {
+      const custodyAccounts = await client.query(
+        `SELECT "id" FROM "CustodyAccount" WHERE "id"=ANY($1::text[]) AND "active"=true`,
+        [custodyIds],
+      );
+      if (custodyAccounts.rowCount !== custodyIds.length) throw new Error("A custody account was not found or is inactive");
+    }
     const status = parsed.data.distributions?.length && distributionRemainder(parsed.data.amountPaise, parsed.data.distributions.map((d) => d.amountPaise)) === 0n ? "FULLY_DISTRIBUTED" : "PARTLY_DISTRIBUTED";
     const id = `receipt-${randomUUID()}`;
     await client.query(`INSERT INTO "CashReceipt" ("id","vendorId","userId","date","amountPaise","receivedBy","purpose","state","idempotencyKey","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
@@ -1139,8 +1374,8 @@ app.post("/receipts", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
       await client.query(`INSERT INTO "CashDistribution" ("id","receiptId","custodyId","amountPaise","date","handedTo","acknowledged","state","idempotencyKey","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,false,'PENDING_ACKNOWLEDGEMENT',$7,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
         [`dist-${randomUUID()}`, id, distribution.custodyId, distribution.amountPaise, parsed.data.date, distribution.handedTo, randomUUID()]);
     }
+    await audit(req.user?.id, "CREATE_RECEIPT", "CashReceipt", id, null, parsed.data, req.ip, client);
     await client.query("COMMIT");
-    await audit(req.user?.id, "CREATE_RECEIPT", "CashReceipt", id, null, parsed.data, req.ip);
     res.status(201).json({ id });
   } catch (error: any) {
     await client.query("ROLLBACK");
@@ -1164,6 +1399,9 @@ app.post("/vendor-entries", requireRole("OWNER", "ACCOUNTS"), async (req, res) =
   const parsed = vendorEntrySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const data = parsed.data;
+  if (data.kind === "CASH_PAYMENT" && data.date > new Date().toISOString().slice(0, 10)) {
+    return res.status(400).json({ error: "Cash payments cannot be future dated" });
+  }
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -1175,16 +1413,30 @@ app.post("/vendor-entries", requireRole("OWNER", "ACCOUNTS"), async (req, res) =
       await client.query("COMMIT");
       return res.status(200).json({ id: previous.rows[0].id, replayed: true });
     }
-    const vendor = await client.query(`SELECT "status" FROM "Vendor" WHERE "id"=$1`, [data.vendorId]);
+    const vendor = await client.query(`SELECT "status","displayName" FROM "Vendor" WHERE "id"=$1`, [data.vendorId]);
     if (!vendor.rowCount) throw new Error("Vendor not found");
     if (data.kind === "CASH_PAYMENT") {
       if (["DISPUTED", "BLOCKED"].includes(vendor.rows[0].status)) throw new Error("Vendor is disputed or blocked");
       if (vendor.rows[0].status === "NEEDS_REVIEW") throw new Error("Vendor must be reviewed before payments");
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`custody-account:${data.custodyId}`]);
       const custody = await client.query(
         `SELECT "id" FROM "CustodyAccount" WHERE "id"=$1 AND "active"=true`,
         [data.custodyId],
       );
       if (!custody.rowCount) throw new Error("Cash account not found or inactive");
+      const closed = await client.query(
+        `SELECT 1 FROM "DayClose" WHERE "date"::date=$1::date AND "status"='APPROVED' LIMIT 1`,
+        [data.date],
+      );
+      if (closed.rowCount) throw new Error("Cannot record a cash payment on a closed day");
+      const source = (await client.query(`
+        SELECT
+          COALESCE((SELECT SUM(CASE WHEN "direction"='in' THEN "amountPaise" ELSE -"amountPaise" END)
+            FROM "CustodyEntry" WHERE "custodyId"=$1 AND "reason"<>'distribution' AND "date"::date<=$2::date),0)
+          + COALESCE((SELECT SUM("amountPaise") FROM "CashDistribution"
+            WHERE "custodyId"=$1 AND "acknowledged"=true AND "date"::date<=$2::date),0) AS balance
+      `, [data.custodyId, data.date])).rows[0].balance;
+      if (BigInt(source) < BigInt(data.amountPaise)) throw new Error("Cash payment exceeds source custody balance");
     }
     const id = `vendor-entry-${randomUUID()}`;
     await client.query(`
@@ -1200,9 +1452,9 @@ app.post("/vendor-entries", requireRole("OWNER", "ACCOUNTS"), async (req, res) =
     if (data.kind === "CASH_PAYMENT") {
       await client.query(`
         INSERT INTO "CustodyEntry" (
-          "id","custodyId","direction","amountPaise","reason","linkedRecord","date","createdAt","updatedAt"
-        ) VALUES ($1,$2,'out',$3,'vendor-cash-payment',$4,$5::date,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
-      `, [`entry-${randomUUID()}`, data.custodyId, data.amountPaise, id, data.date]);
+          "id","custodyId","direction","amountPaise","reason","linkedRecord","counterparty","purpose","note","date","createdAt","updatedAt"
+        ) VALUES ($1,$2,'out',$3,'vendor-cash-payment',$4,$5,'Cash payment to vendor',$6,$7::date,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+      `, [`entry-${randomUUID()}`, data.custodyId, data.amountPaise, id, vendor.rows[0].displayName, data.note ?? null, data.date]);
     }
     await client.query(`
       INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","afterJson","ip","timestamp")
@@ -1494,9 +1746,21 @@ app.post("/distributions/:id/acknowledge", requireRole("OWNER", "ACCOUNTS"), asy
       VALUES ($1,$2,'in',$3,'distribution',$4,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
     `, [`entry-${randomUUID()}`, result.rows[0].custodyId, result.rows[0].amountPaise, result.rows[0].receiptId]);
     await client.query(`
-      INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","afterJson","ip","timestamp")
-      VALUES (gen_random_uuid()::text,$1,'ACKNOWLEDGE_DISTRIBUTION','CashDistribution',$2,$3,$4,CURRENT_TIMESTAMP)
-    `, [req.user?.id ?? null, entryId, JSON.stringify(ack.data), req.ip ?? null]);
+      INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","beforeJson","afterJson","ip","timestamp")
+      VALUES (gen_random_uuid()::text,$1,'ACKNOWLEDGE_DISTRIBUTION','CashDistribution',$2,$3,$4,$5,CURRENT_TIMESTAMP)
+    `, [
+      req.user?.id ?? null,
+      entryId,
+      JSON.stringify({ acknowledged: false, state: "PENDING_ACKNOWLEDGEMENT" }),
+      JSON.stringify({
+        acknowledged: true,
+        acknowledgement: ack.data.acknowledgement,
+        receiptId: result.rows[0].receiptId,
+        custodyId: result.rows[0].custodyId,
+        amountPaise: String(result.rows[0].amountPaise),
+      }),
+      req.ip ?? null,
+    ]);
     await client.query("COMMIT");
     res.json({ acknowledged: true, id: entryId });
   } catch (error) {
@@ -1514,8 +1778,18 @@ app.post("/entries/:id/reverse", requireRole("OWNER", "ACCOUNTS"), async (req, r
   const entryId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
   const table = parsed.data.entity === "BankTransfer" ? "BankTransfer" : "CashReceipt";
   if (req.user?.role === "ACCOUNTS") {
-    await pool.query(`INSERT INTO "Reversal" ("id","requesterId","reason","state","entityType","entityId","createdAt","updatedAt") VALUES ($1,$2,$3,'REQUESTED',$4,$5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`reversal-${randomUUID()}`, req.user.id, parsed.data.reason, table, entryId]);
-    await audit(req.user.id, "REQUEST_REVERSAL", table, entryId, null, { reason: parsed.data.reason });
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`INSERT INTO "Reversal" ("id","requesterId","reason","state","entityType","entityId","createdAt","updatedAt") VALUES ($1,$2,$3,'REQUESTED',$4,$5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`reversal-${randomUUID()}`, req.user.id, parsed.data.reason, table, entryId]);
+      await audit(req.user.id, "REQUEST_REVERSAL", table, entryId, null, { reason: parsed.data.reason }, req.ip, client);
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
     return res.status(202).json({ state: "REQUESTED" });
   }
   const client = await pool.connect();
@@ -1534,8 +1808,9 @@ app.post("/entries/:id/reverse", requireRole("OWNER", "ACCOUNTS"), async (req, r
     }
     await client.query(`UPDATE "${table}" SET "state"='REVERSED',"updatedAt"=CURRENT_TIMESTAMP WHERE "id"=$1`, [entryId]);
     await client.query(`INSERT INTO "Reversal" ("id","requesterId","reason","state","entityType","entityId","createdAt","updatedAt") VALUES ($1,$2,$3,'APPROVED',$4,$5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`reversal-${randomUUID()}`, req.user?.id ?? "seed-owner", parsed.data.reason, table, entryId]);
+    const before = { state: original.state, amountPaise: String(original.amountPaise), date: original.date, vendorId: original.vendorId };
+    await audit(req.user?.id, "REVERSE_ENTRY", table, entryId, before, { state: "REVERSED", offsetId, reason: parsed.data.reason }, req.ip, client);
     await client.query("COMMIT");
-    await audit(req.user?.id, "REVERSE_ENTRY", table, entryId, original, { offsetId, reason: parsed.data.reason }, req.ip);
     res.status(201).json({ originalId: entryId, offsetId, state: "REVERSED" });
   } catch (error: any) {
     await client.query("ROLLBACK");
@@ -1550,8 +1825,9 @@ app.get("/custody/:id/opening-balance", requireRole("OWNER", "CEO", "ACCOUNTS"),
   )).rows[0];
   const balance = (await pool.query(`
     SELECT
-      COALESCE((SELECT SUM("amountPaise") FROM "CustodyEntry" WHERE "custodyId"=$1 AND "direction"='in'),0)
-      - COALESCE((SELECT SUM("amountPaise") FROM "CustodyEntry" WHERE "custodyId"=$1 AND "direction"='out'),0)
+      COALESCE((SELECT SUM("amountPaise") FROM "CustodyEntry" WHERE "custodyId"=$1 AND "direction"='in' AND "reason"<>'distribution'),0)
+      - COALESCE((SELECT SUM("amountPaise") FROM "CustodyEntry" WHERE "custodyId"=$1 AND "direction"='out' AND "reason"<>'distribution'),0)
+      + COALESCE((SELECT SUM("amountPaise") FROM "CashDistribution" WHERE "custodyId"=$1 AND "acknowledged"=true),0)
       AS balance
   `, [req.params.id])).rows[0].balance;
   res.json({
@@ -1580,7 +1856,7 @@ app.post("/custody/:id/opening-balance", requireRole("OWNER", "ACCOUNTS"), async
       if (!old) { await client.query("ROLLBACK"); return res.status(404).json({ error: "No active opening balance" }); }
       await client.query(`UPDATE "OpeningBalance" SET "state"='REVERSED' WHERE "id"=$1`, [old.id]);
       await client.query(`INSERT INTO "CustodyEntry" ("id","custodyId","direction","amountPaise","reason","linkedRecord","date","createdAt","updatedAt") VALUES ($1,$2,$3,$4,'opening-reversal',$5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`entry-${randomUUID()}`, req.params.id, old.direction === "TO_TAKE" ? "out" : "in", old.amountPaise, old.id]);
-      await client.query(`INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","beforeJson","afterJson","timestamp") VALUES (gen_random_uuid()::text,$1,'CLEAR_CUSTODY_OPENING','OpeningBalance',$2,$3,$4,CURRENT_TIMESTAMP)`, [req.user?.id ?? null, old.id, JSON.stringify(old), JSON.stringify({ state: "REVERSED" })]);
+      await client.query(`INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","beforeJson","afterJson","ip","timestamp") VALUES (gen_random_uuid()::text,$1,'CLEAR_CUSTODY_OPENING','OpeningBalance',$2,$3,$4,$5,CURRENT_TIMESTAMP)`, [req.user?.id ?? null, old.id, JSON.stringify(old), JSON.stringify({ state: "REVERSED" }), req.ip ?? null]);
       await client.query("COMMIT");
       return res.status(200).json({ reversedId: old.id });
     }
@@ -1596,7 +1872,20 @@ app.post("/custody/:id/opening-balance", requireRole("OWNER", "ACCOUNTS"), async
       [openingId, req.params.id, parsed.data.direction, parsed.data.amountPaise.toString(), parsed.data.asOfDate, parsed.data.note ?? null, pending ? "PENDING_APPROVAL" : "ACTIVE", old?.id ?? null, req.user?.id ?? null, parsed.data.idempotencyKey],
     );
     if (!pending) await client.query(`INSERT INTO "CustodyEntry" ("id","custodyId","direction","amountPaise","reason","linkedRecord","date","createdAt","updatedAt") VALUES ($1,$2,$3,$4,'opening',$5,$6::date,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`entry-${randomUUID()}`, req.params.id, parsed.data.direction === "TO_TAKE" ? "in" : "out", parsed.data.amountPaise.toString(), openingId, parsed.data.asOfDate]);
-    await client.query(`INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","beforeJson","afterJson","timestamp") VALUES (gen_random_uuid()::text,$1,'SET_CUSTODY_OPENING','OpeningBalance',$2,$3,$4,CURRENT_TIMESTAMP)`, [req.user?.id ?? null, openingId, JSON.stringify(old ?? null), JSON.stringify({ amountPaise: parsed.data.amountPaise, asOfDate: parsed.data.asOfDate, state: pending ? "PENDING_APPROVAL" : "ACTIVE" })]);
+    await client.query(`INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","beforeJson","afterJson","ip","timestamp") VALUES (gen_random_uuid()::text,$1,'SET_CUSTODY_OPENING','OpeningBalance',$2,$3,$4,$5,CURRENT_TIMESTAMP)`, [
+      req.user?.id ?? null,
+      openingId,
+      JSON.stringify(old ?? null),
+      JSON.stringify({
+        custodyId: req.params.id,
+        direction: parsed.data.direction,
+        amountPaise: parsed.data.amountPaise,
+        asOfDate: parsed.data.asOfDate,
+        note: parsed.data.note ?? null,
+        state: pending ? "PENDING_APPROVAL" : "ACTIVE",
+      }),
+      req.ip ?? null,
+    ]);
     await client.query("COMMIT");
     res.status(pending ? 202 : 200).json({ id: openingId, state: pending ? "PENDING_APPROVAL" : "ACTIVE" });
   } catch (error: any) {
@@ -1608,33 +1897,96 @@ app.post("/custody/:id/opening-balance", requireRole("OWNER", "ACCOUNTS"), async
 app.post("/custody/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
   const parsed = z.object({
     fromCustodyId: z.string(),
-    toCustodyId: z.string(),
+    toCustodyId: z.string().optional(),
+    externalDestination: z.string().trim().min(1).max(120).optional(),
     amountPaise: z.number().int().positive(),
     date: z.string().refine(isValidDateInput),
-    note: z.string().optional(),
+    purpose: z.string().trim().min(1).max(120).optional(),
+    note: z.string().trim().max(500).optional(),
     idempotencyKey: z.string().uuid(),
+  }).superRefine((movement, context) => {
+    if (movement.toCustodyId && movement.externalDestination) {
+      context.addIssue({ code: "custom", message: "Choose a cash ledger or an external destination, not both", path: ["toCustodyId"] });
+    } else if (!movement.toCustodyId && !movement.externalDestination) {
+      context.addIssue({ code: "custom", message: "Select a destination", path: ["toCustodyId"] });
+    } else if (movement.externalDestination && !movement.purpose) {
+      context.addIssue({ code: "custom", message: "A purpose is required for cash paid outside custody", path: ["purpose"] });
+    }
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   if (parsed.data.fromCustodyId === parsed.data.toCustodyId) return res.status(400).json({ error: "Source and destination must differ" });
   if (parsed.data.date > new Date().toISOString().slice(0, 10)) return res.status(400).json({ error: "Transfer cannot be future dated" });
-  const idem = await pool.query(`SELECT "linkedRecord" FROM "CustodyEntry" WHERE "linkedRecord"=$1 LIMIT 1`, [`custody-transfer:${parsed.data.idempotencyKey}`]);
-  if (idem.rowCount) return res.status(200).json({ linkedRecord: idem.rows[0].linkedRecord, idempotent: true });
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`custody-movement:${parsed.data.idempotencyKey}`]);
+    const linkedRecord = `custody-transfer:${parsed.data.idempotencyKey}`;
+    const previous = await client.query(`SELECT "linkedRecord" FROM "CustodyEntry" WHERE "linkedRecord"=$1 LIMIT 1`, [linkedRecord]);
+    if (previous.rowCount) {
+      await client.query("COMMIT");
+      return res.status(200).json({ linkedRecord: previous.rows[0].linkedRecord, idempotent: true });
+    }
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`custody-account:${parsed.data.fromCustodyId}`]);
+    const custodyIds = [parsed.data.fromCustodyId, ...(parsed.data.toCustodyId ? [parsed.data.toCustodyId] : [])];
+    const custodyAccounts = await client.query(
+      `SELECT "id","name" FROM "CustodyAccount" WHERE "id"=ANY($1::text[]) AND "active"=true FOR SHARE`,
+      [custodyIds],
+    );
+    if (custodyAccounts.rowCount !== custodyIds.length) throw new Error("A cash account was not found or is inactive");
+    const sourceAccount = custodyAccounts.rows.find((account) => account.id === parsed.data.fromCustodyId);
+    const destinationAccount = parsed.data.toCustodyId
+      ? custodyAccounts.rows.find((account) => account.id === parsed.data.toCustodyId)
+      : undefined;
     const closed = await client.query(`SELECT 1 FROM "DayClose" WHERE "date"::date=$1::date AND "status"='APPROVED' LIMIT 1`, [parsed.data.date]);
     if (closed.rowCount) throw new Error("Cannot transfer on a closed day");
     const source = (await client.query(`
-      SELECT COALESCE(SUM(CASE WHEN "direction"='in' THEN "amountPaise" ELSE -"amountPaise" END),0) AS balance
-      FROM "CustodyEntry" WHERE "custodyId"=$1
-    `, [parsed.data.fromCustodyId])).rows[0].balance;
+      SELECT
+        COALESCE((SELECT SUM(CASE WHEN "direction"='in' THEN "amountPaise" ELSE -"amountPaise" END)
+          FROM "CustodyEntry" WHERE "custodyId"=$1 AND "reason"<>'distribution' AND "date"::date<=$2::date),0)
+        + COALESCE((SELECT SUM("amountPaise") FROM "CashDistribution"
+          WHERE "custodyId"=$1 AND "acknowledged"=true AND "date"::date<=$2::date),0) AS balance
+    `, [parsed.data.fromCustodyId, parsed.data.date])).rows[0].balance;
     if (BigInt(source) < BigInt(parsed.data.amountPaise)) throw new Error("Transfer exceeds source custody balance");
-    const linkedRecord = `custody-transfer:${parsed.data.idempotencyKey}`;
-    await client.query(`INSERT INTO "CustodyEntry" ("id","custodyId","direction","amountPaise","reason","linkedRecord","date","createdAt","updatedAt") VALUES ($1,$2,'out',$3,'custody-transfer',$4,$5::date,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`entry-${randomUUID()}`, parsed.data.fromCustodyId, parsed.data.amountPaise.toString(), linkedRecord, parsed.data.date]);
-    await client.query(`INSERT INTO "CustodyEntry" ("id","custodyId","direction","amountPaise","reason","linkedRecord","date","createdAt","updatedAt") VALUES ($1,$2,'in',$3,'custody-transfer',$4,$5::date,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, [`entry-${randomUUID()}`, parsed.data.toCustodyId, parsed.data.amountPaise.toString(), linkedRecord, parsed.data.date]);
-    await client.query(`INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","beforeJson","afterJson","timestamp") VALUES (gen_random_uuid()::text,$1,'CUSTODY_TRANSFER','CustodyTransfer',$2,$3,$4,CURRENT_TIMESTAMP)`, [req.user?.id ?? null, linkedRecord, JSON.stringify({ fromCustodyId: parsed.data.fromCustodyId, sourceBalancePaise: source }), JSON.stringify({ toCustodyId: parsed.data.toCustodyId, amountPaise: parsed.data.amountPaise, date: parsed.data.date, note: parsed.data.note ?? null })]);
+    const isCustodyTransfer = Boolean(destinationAccount);
+    const purpose = parsed.data.purpose ?? "Custody transfer";
+    await client.query(`
+      INSERT INTO "CustodyEntry" (
+        "id","custodyId","direction","amountPaise","reason","linkedRecord","counterparty","purpose","note","date","createdAt","updatedAt"
+      ) VALUES ($1,$2,'out',$3,$4,$5,$6,$7,$8,$9::date,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+    `, [
+      `entry-${randomUUID()}`, parsed.data.fromCustodyId, parsed.data.amountPaise.toString(),
+      isCustodyTransfer ? "custody-transfer" : "cash-disbursement", linkedRecord,
+      destinationAccount?.name ?? parsed.data.externalDestination, purpose,
+      parsed.data.note ?? null, parsed.data.date,
+    ]);
+    if (destinationAccount && sourceAccount) {
+      await client.query(`
+        INSERT INTO "CustodyEntry" (
+          "id","custodyId","direction","amountPaise","reason","linkedRecord","counterparty","purpose","note","date","createdAt","updatedAt"
+        ) VALUES ($1,$2,'in',$3,'custody-transfer',$4,$5,$6,$7,$8::date,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+      `, [
+        `entry-${randomUUID()}`, parsed.data.toCustodyId, parsed.data.amountPaise.toString(),
+        linkedRecord, sourceAccount.name, purpose, parsed.data.note ?? null, parsed.data.date,
+      ]);
+    }
+    await client.query(`
+      INSERT INTO "AuditLog" ("id","userId","action","entity","entityId","beforeJson","afterJson","ip","timestamp")
+      VALUES (gen_random_uuid()::text,$1,$2,'CustodyMovement',$3,$4,$5,$6,CURRENT_TIMESTAMP)
+    `, [
+      req.user?.id ?? null, isCustodyTransfer ? "CUSTODY_TRANSFER" : "CASH_DISBURSEMENT",
+      linkedRecord, JSON.stringify({ fromCustodyId: parsed.data.fromCustodyId, sourceBalancePaise: source }),
+      JSON.stringify({
+        toCustodyId: parsed.data.toCustodyId ?? null,
+        externalDestination: parsed.data.externalDestination ?? null,
+        purpose,
+        amountPaise: parsed.data.amountPaise,
+        date: parsed.data.date,
+        note: parsed.data.note ?? null,
+      }),
+      req.ip ?? null,
+    ]);
     await client.query("COMMIT");
-    res.status(201).json({ linkedRecord, amountPaise: parsed.data.amountPaise.toString() });
+    res.status(201).json({ linkedRecord, amountPaise: parsed.data.amountPaise.toString(), type: isCustodyTransfer ? "TRANSFER" : "DISBURSEMENT" });
   } catch (error: any) {
     await client.query("ROLLBACK");
     res.status(400).json({ error: error.message });
@@ -1643,7 +1995,7 @@ app.post("/custody/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res
 
 app.get("/custody", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_req, res) => {
   const result = await pool.query(`
-    SELECT c."id",c."name",
+    SELECT c."id",c."name",c."active",
       COALESCE((SELECT "amountPaise" FROM "OpeningBalance" o WHERE o."custodyId"=c."id" AND o."state"='ACTIVE' LIMIT 1),0) AS "openingPaise",
       COALESCE((SELECT SUM(e."amountPaise") FILTER (WHERE e."direction"='in' AND e."reason"<>'distribution') FROM "CustodyEntry" e WHERE e."custodyId"=c."id"),0)
       - COALESCE((SELECT SUM(e."amountPaise") FILTER (WHERE e."direction"='out' AND e."reason"<>'distribution') FROM "CustodyEntry" e WHERE e."custodyId"=c."id"),0)
@@ -1661,28 +2013,52 @@ app.get("/custody/entries", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req,
     return res.status(400).json({ error: "Provide a valid start and end date." });
   }
   const result = await pool.query(`
-    SELECT entries."id",entries."date",entries."custodyId",entries."custodyName",
-      entries."direction",entries."amountPaise",entries."reason",entries."reference",
-      entries."handedTo",entries."acknowledgement",entries."state"
-    FROM (
+    WITH ledger_entries AS (
       SELECT d."id",d."date",d."custodyId",c."name" AS "custodyName",'in' AS "direction",
         d."amountPaise",'distribution' AS "reason",d."receiptId" AS "reference",
-        d."handedTo",d."acknowledgement",d."state"::text AS "state"
+        d."handedTo",d."acknowledgement",NULL::text AS "counterparty",
+        NULL::text AS "purpose",NULL::text AS "note",
+        CASE WHEN d."acknowledged" THEN 'ACKNOWLEDGED' ELSE d."state"::text END AS "state",
+        d."createdAt"
       FROM "CashDistribution" d
       JOIN "CustodyAccount" c ON c."id"=d."custodyId"
       UNION ALL
       SELECT e."id",e."date",e."custodyId",c."name" AS "custodyName",
         e."direction",e."amountPaise",e."reason",e."linkedRecord" AS "reference",
-        NULL AS "handedTo",NULL AS "acknowledgement",'POSTED' AS "state"
+        NULL AS "handedTo",NULL AS "acknowledgement",e."counterparty",e."purpose",e."note",
+        'POSTED' AS "state",e."createdAt"
       FROM "CustodyEntry" e
       JOIN "CustodyAccount" c ON c."id"=e."custodyId"
       WHERE e."reason"<>'distribution'
-    ) entries
+    ),
+    entries_with_balance AS (
+      SELECT ledger_entries.*,
+        SUM(CASE WHEN ledger_entries."state" IN ('ACKNOWLEDGED','POSTED')
+          THEN CASE WHEN ledger_entries."direction"='in' THEN ledger_entries."amountPaise" ELSE -ledger_entries."amountPaise" END
+          ELSE 0 END)
+        OVER (
+          PARTITION BY ledger_entries."custodyId"
+          ORDER BY ledger_entries."date",ledger_entries."createdAt",ledger_entries."id"
+          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS "runningPaise"
+      FROM ledger_entries
+    )
+    SELECT entries."id",entries."date",entries."custodyId",entries."custodyName",
+      entries."direction",entries."amountPaise",entries."reason",entries."reference",
+      entries."handedTo",entries."acknowledgement",entries."counterparty",
+      entries."purpose",entries."note",entries."state",entries."runningPaise"
+    FROM entries_with_balance entries
     WHERE ($1::date IS NULL OR entries."date">=$1::date)
       AND ($2::date IS NULL OR entries."date"<$2::date+INTERVAL '1 day')
-    ORDER BY entries."date" DESC,entries."id"
+    ORDER BY entries."date" DESC,entries."createdAt" DESC,entries."id" DESC
   `, [hasDateRange ? from : null, hasDateRange ? to : null]);
-  res.json({ items: result.rows.map((row) => ({ ...row, amountPaise: BigInt(row.amountPaise).toString() })) });
+  res.json({
+    items: result.rows.map((row) => ({
+      ...row,
+      amountPaise: BigInt(row.amountPaise).toString(),
+      runningPaise: BigInt(row.runningPaise).toString(),
+    })),
+  });
 });
 
 if (webDistDir) {

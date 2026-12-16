@@ -10,7 +10,15 @@ const summary = {
   exchangesThisMonth: "1",
   vendorPositions: [{ id: "vendor-1", name: "Example Supplier", netPaise: "-1234500", label: "Vendor owes us ₹12,345", pendingDays: 2 }],
   needsAttention: { undistributedReceipts: "0", openApprovals: "0", disputedVendors: "0", missingProofs: "0", backdatedEntries: "0", dayNotClosed: "0" },
-  recentActivity: [],
+  recentActivity: [{
+    id: "audit-dashboard-1",
+    action: "CREATE_RECEIPT",
+    entity: "CashReceipt",
+    entityId: "receipt-1",
+    timestamp: "2026-12-10T09:00:00.000Z",
+    actorName: "Finance User",
+    actorEmail: "finance@example.test",
+  }],
   oldestPendingBalanceDays: 2,
   trends: [],
   cashDestinations: [],
@@ -56,6 +64,53 @@ test("renders live summary data returned by the API", async ({ page }) => {
   await expect(page.getByText("Swift Strips India Private Limited").first()).toBeVisible();
   await expect(page.getByText("Example Supplier")).toBeVisible();
   await expect(page.getByText("₹12,345").first()).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Audit trail" })).toBeVisible();
+  await expect(page.getByText("Finance User · CashReceipt #receipt-1")).toBeVisible();
+});
+
+test("shows searchable audit entries with actor and before-after details", async ({ page }) => {
+  const auditResponse = {
+    items: [{
+      id: "audit-1",
+      action: "CREATE_TRANSFER",
+      entity: "BankTransfer",
+      entityId: "transfer-1",
+      beforeJson: null,
+      afterJson: JSON.stringify({ amountPaise: 5000000, purpose: "Supplier payment" }),
+      ip: "192.0.2.10",
+      timestamp: "2026-12-10T09:00:00.000Z",
+      userId: "user-1",
+      actorName: "Finance User",
+      actorEmail: "finance@example.test",
+      actorRole: "OWNER",
+    }],
+    page: 1,
+    pageSize: 25,
+    total: 1,
+    totalPages: 1,
+    filters: { actions: ["CREATE_TRANSFER"], entities: ["BankTransfer"] },
+  };
+  await page.route("**/api/audit**", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify(auditResponse),
+  }));
+  await page.goto("/#audit");
+
+  await expect(page.getByRole("heading", { name: "Audit log" })).toBeVisible();
+  await expect(page.getByRole("table").getByText("Finance User", { exact: true })).toBeVisible();
+  await expect(page.getByText("transfer-1")).toBeVisible();
+  await page.getByText("View details").click();
+  await expect(page.getByText('"amountPaise": 5000000')).toBeVisible();
+  await expect(page.getByText("IP address: 192.0.2.10")).toBeVisible();
+
+  await page.getByRole("textbox", { name: "Search audit log" }).fill("transfer-1");
+  const filteredRequest = page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return url.pathname.endsWith("/api/audit") && url.searchParams.get("search") === "transfer-1";
+  });
+  await page.getByRole("button", { name: "Apply filters" }).click();
+  await filteredRequest;
 });
 
 test("applies a custom date range to dashboard activity requests", async ({ page }) => {
@@ -192,7 +247,11 @@ test("saves the transfer and cash distribution through one exchange request", as
   await page.route("**/api/custody", (route) => route.fulfill({
     status: 200,
     contentType: "application/json",
-    body: JSON.stringify({ items: [{ id: "office", name: "Office Cash Box" }, { id: "home", name: "Home Custody" }] }),
+    body: JSON.stringify({ items: [
+      { id: "office", name: "Office Cash Box" },
+      { id: "home", name: "Home Custody" },
+      { id: "site-safe", name: "Site Safe" },
+    ] }),
   }));
   await page.route("**/api/exchanges", async (route) => {
     submitted = route.request().postDataJSON();
@@ -205,14 +264,14 @@ test("saves the transfer and cash distribution through one exchange request", as
   await page.getByLabel("Transfer amount (₹)").fill("100");
   await page.getByLabel("UTR / reference").fill("UTR123456");
   await page.getByLabel("Cash received (₹)").fill("50");
-  await page.getByLabel("Office distribution (₹)").fill("50");
+  await page.getByLabel("Allocate to Home Custody (₹)").fill("50");
   await page.getByRole("button", { name: "Review and save" }).click();
 
   await expect(page.getByRole("status")).toHaveText("Exchange saved successfully.");
   expect(submitted).toMatchObject({
     vendorId: "vendor-1",
     amountPaise: 10000,
-    receipt: { amountPaise: 5000, distributions: [{ custodyId: "office", amountPaise: 5000 }] },
+    receipt: { amountPaise: 5000, distributions: [{ custodyId: "home", amountPaise: 5000 }] },
   });
 });
 
@@ -236,6 +295,7 @@ test("shows cash ledger activity and exports the selected account to CSV", async
         custodyName: "Office Cash Box",
         direction: "in",
         amountPaise: "25000",
+        runningPaise: "25000",
         reason: "distribution",
         reference: "receipt-1",
         handedTo: "Office Custodian",
@@ -249,6 +309,7 @@ test("shows cash ledger activity and exports the selected account to CSV", async
         custodyName: "Home Custody",
         direction: "in",
         amountPaise: "10000",
+        runningPaise: "0",
         reason: "distribution",
         reference: "receipt-2",
         handedTo: "Home Custodian",
@@ -261,6 +322,8 @@ test("shows cash ledger activity and exports the selected account to CSV", async
 
   await expect(page.getByText("Office Custodian")).toBeVisible();
   await expect(page.getByText("Home Custodian")).toBeVisible();
+  await expect(page.getByRole("columnheader", { name: "Balance after" })).toBeVisible();
+  await expect(page.getByRole("row").filter({ hasText: "Office Custodian" })).toContainText("₹250");
   await page.getByLabel("Filter cash ledger by account").selectOption("office");
   await expect(page.getByText("Office Custodian")).toBeVisible();
   await expect(page.getByText("Home Custodian")).toHaveCount(0);
@@ -287,6 +350,7 @@ test("acknowledges a pending cash distribution from the custody ledger", async (
     custodyName: "Home Custody",
     direction: "in",
     amountPaise: "10000",
+    runningPaise: "0",
     reason: "distribution",
     reference: "receipt-2",
     handedTo: "Home Custodian",
@@ -480,7 +544,7 @@ test("records a vendor opening balance from the Vendors transaction dialog", asy
 });
 
 test("records an Office/Home transfer from Cash Distribution & Transfers", async ({ page }) => {
-  let submitted: Record<string, unknown> | undefined;
+  const submitted: Array<Record<string, unknown>> = [];
   await page.route("**/api/custody", (route) => route.fulfill({
     status: 200,
     contentType: "application/json",
@@ -496,7 +560,7 @@ test("records an Office/Home transfer from Cash Distribution & Transfers", async
     body: JSON.stringify({ items: [] }),
   }));
   await page.route("**/api/custody/transfers", async (route) => {
-    submitted = route.request().postDataJSON();
+    submitted.push(route.request().postDataJSON());
     await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ linkedRecord: "transfer-1" }) });
   });
   await page.goto("/#cash");
@@ -504,12 +568,49 @@ test("records an Office/Home transfer from Cash Distribution & Transfers", async
 
   const dialog = page.getByRole("dialog", { name: "Cash Distribution & Transfers" });
   await dialog.getByLabel("Amount to Pay (₹)").fill("2000");
-  await expect(dialog.getByText("Home Custody Books:")).toBeVisible();
   await dialog.getByRole("button", { name: "Record Transfer" }).click();
 
-  await expect.poll(() => submitted?.fromCustodyId).toBe("home-ledger");
-  expect(submitted?.toCustodyId).toBe("office-ledger");
-  expect(submitted?.amountPaise).toBe(200000);
+  await expect.poll(() => submitted).toHaveLength(1);
+  expect(submitted[0]).toMatchObject({ fromCustodyId: "home-ledger", toCustodyId: "office-ledger", amountPaise: 200000 });
+
+  await page.getByRole("button", { name: "Cash Distribution & Transfers" }).click();
+  const reverseDialog = page.getByRole("dialog", { name: "Cash Distribution & Transfers" });
+  await reverseDialog.getByLabel("Cash paid from").selectOption("office-ledger");
+  await reverseDialog.getByLabel("Amount to Pay (₹)").fill("500");
+  await reverseDialog.getByRole("button", { name: "Record Transfer" }).click();
+  await expect.poll(() => submitted).toHaveLength(2);
+  expect(submitted[1]).toMatchObject({ fromCustodyId: "office-ledger", toCustodyId: "home-ledger", amountPaise: 50000 });
+});
+
+test("records cash paid from a custody ledger to an external place with purpose", async ({ page }) => {
+  let submitted: Record<string, unknown> | undefined;
+  await page.route("**/api/custody", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [{ id: "office-ledger", name: "Office Cash Box", balancePaise: "250000" }] }),
+  }));
+  await page.route("**/api/custody/entries", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [] }),
+  }));
+  await page.route("**/api/custody/transfers", async (route) => {
+    submitted = route.request().postDataJSON();
+    await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ linkedRecord: "disbursement-1" }) });
+  });
+  await page.goto("/#cash");
+  await page.getByRole("button", { name: "Cash Distribution & Transfers" }).click();
+
+  const dialog = page.getByRole("dialog", { name: "Cash Distribution & Transfers" });
+  await dialog.getByLabel("Movement type").selectOption("external");
+  await dialog.getByLabel("Paid / handed to").fill("Project Site A");
+  await dialog.getByLabel("Purpose").fill("Wages");
+  await dialog.getByLabel("Amount to Pay (₹)").fill("1500");
+  await dialog.getByRole("button", { name: "Record Cash Out" }).click();
+
+  await expect.poll(() => submitted?.externalDestination).toBe("Project Site A");
+  expect(submitted).toMatchObject({ fromCustodyId: "office-ledger", purpose: "Wages", amountPaise: 150000 });
+  expect(submitted).not.toHaveProperty("toCustodyId");
 });
 
 test("records a manual vendor bill from Single Ledger Entry", async ({ page }) => {
@@ -577,6 +678,42 @@ test("records a bank payment from Single Ledger Entry without selecting a compan
   expect(submitted).not.toHaveProperty("bankAccountId");
 });
 
+test("assigns a manual vendor cash receipt to the selected custody ledger", async ({ page }) => {
+  let submitted: Record<string, unknown> | undefined;
+  await page.route("**/api/custody", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [
+      { id: "home-ledger", name: "Home Custody", balancePaise: "0" },
+      { id: "office-ledger", name: "Office Cash Box", balancePaise: "0" },
+    ] }),
+  }));
+  await page.route("**/api/bank-accounts", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [] }),
+  }));
+  await page.route("**/api/receipts", async (route) => {
+    submitted = route.request().postDataJSON();
+    await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ id: "receipt-1" }) });
+  });
+  await page.goto("/#vendors");
+  await page.getByRole("button", { name: "Record Vendor Transaction" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Single Ledger Entry" }).click();
+
+  const dialog = page.getByRole("dialog", { name: "Single Ledger Entry" });
+  await dialog.getByLabel("Vendor", { exact: true }).selectOption("vendor-1");
+  await dialog.getByLabel("Entry type").selectOption("CASH_RECEIPT");
+  await dialog.getByLabel("Amount (₹)").fill("5000000");
+  await dialog.getByLabel("Cash received at").selectOption("home-ledger");
+  await dialog.getByRole("button", { name: "Record ledger entry" }).click();
+
+  await expect.poll(() => submitted?.amountPaise).toBe(500000000);
+  expect(submitted?.distributions).toEqual([
+    { custodyId: "home-ledger", amountPaise: 500000000, handedTo: "Accounts" },
+  ]);
+});
+
 test("records a barter exchange with a partially allocated receipt", async ({ page }) => {
   let submitted: {
     receipt?: {
@@ -612,15 +749,15 @@ test("records a barter exchange with a partially allocated receipt", async ({ pa
   await dialog.getByLabel("Paid to vendor (₹)").fill("1000");
   await dialog.getByLabel("UTR / bank reference").fill("UTR123456");
   await dialog.getByLabel("Cash received (₹)").fill("200");
-  await dialog.getByLabel("Office split (₹)").fill("100");
-  await dialog.getByLabel("Home split (₹)").fill("50");
+  await dialog.getByLabel("Allocate to Office Cash Box (₹)").fill("100");
+  await dialog.getByLabel("Allocate to Home Custody (₹)").fill("50");
   await dialog.getByRole("button", { name: "Save barter exchange" }).click();
 
   await expect.poll(() => submitted?.receipt?.amountPaise).toBe(20000);
   expect(submitted?.receipt?.date).toBeTruthy();
   expect(submitted?.receipt?.distributions).toEqual([
-    { custodyId: "office-ledger", amountPaise: 10000, handedTo: "Office Custodian" },
-    { custodyId: "home-ledger", amountPaise: 5000, handedTo: "Owner" },
+    { custodyId: "office-ledger", amountPaise: 10000, handedTo: "Accounts" },
+    { custodyId: "home-ledger", amountPaise: 5000, handedTo: "Accounts" },
   ]);
 });
 
@@ -738,8 +875,8 @@ test("allocates existing unallocated cash to Office and Home", async ({ page }) 
 
   const dialog = page.getByRole("dialog", { name: "Cash Distribution & Transfers" });
   await dialog.getByRole("button", { name: "Split Unallocated Pool" }).click();
-  await dialog.getByLabel("Allocate to Office (₹)").fill("200");
-  await dialog.getByLabel("Allocate to Home (₹)").fill("100");
+  await dialog.getByLabel("Allocate to Office Cash Box (₹)").fill("200");
+  await dialog.getByLabel("Allocate to Home Custody (₹)").fill("100");
   await dialog.getByRole("button", { name: "Allocate cash" }).click();
 
   await expect.poll(() => submitted?.allocations).toEqual([

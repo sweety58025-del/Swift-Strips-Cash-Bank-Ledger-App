@@ -21,7 +21,7 @@ type Summary = {
   exchangesThisMonth: string;
   vendorPositions: Array<{ id: string; name: string; netPaise: string; label: string; pendingDays: number }>;
   needsAttention: { undistributedReceipts: string; openApprovals: string; disputedVendors: string; missingProofs: string; backdatedEntries: string; dayNotClosed: string };
-  recentActivity: Array<{ id: string; action: string; entity: string; entityId: string | null; timestamp: string }>;
+  recentActivity: Array<{ id: string; action: string; entity: string; entityId: string | null; timestamp: string; actorName?: string | null; actorEmail?: string | null }>;
   oldestPendingBalanceDays: number;
   trends: Array<{ month: string; transfersPaise: string; receiptsPaise: string }>;
   cashDestinations: Array<{ name: string; balancePaise: string }>;
@@ -32,6 +32,28 @@ type Vendor = { id: string; name: string; phone: string | null; status: string; 
 type ManagedUser = { id: string; email: string; name: string; role: "OWNER" | "CEO" | "ACCOUNTS"; active: boolean; totpEnabled: boolean; createdAt: string };
 type UserRole = ManagedUser["role"];
 type DateFilter = { from: string; to: string; label: string };
+type AuditEntry = {
+  id: string;
+  action: string;
+  entity: string;
+  entityId: string | null;
+  beforeJson: string | null;
+  afterJson: string | null;
+  ip: string | null;
+  timestamp: string;
+  userId: string | null;
+  actorName: string | null;
+  actorEmail: string | null;
+  actorRole: string | null;
+};
+type AuditResponse = {
+  items: AuditEntry[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  filters: { actions: string[]; entities: string[] };
+};
 
 const indian = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 });
 const rupees = (paise: string) => indian.format(Number(paise) / 100);
@@ -127,6 +149,25 @@ function relativeTime(timestamp: string) {
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours}h ago`;
   return `${Math.floor(hours / 24)}d ago`;
+}
+
+function formatAuditAction(action: string) {
+  return action.toLowerCase().split("_").map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
+}
+
+function actorInitials(name?: string | null, email?: string | null) {
+  const label = name?.trim() || email?.trim() || "System";
+  const words = label.split(/[\s@._-]+/).filter(Boolean);
+  return (words.length > 1 ? `${words[0][0]}${words[1][0]}` : label.slice(0, 2)).toUpperCase();
+}
+
+function prettyAuditJson(value: string | null) {
+  if (!value) return "No details recorded";
+  try {
+    return JSON.stringify(JSON.parse(value), null, 2);
+  } catch {
+    return value;
+  }
 }
 
 function createInitialPassword() {
@@ -287,8 +328,15 @@ function Dashboard({ dateFilter, onDateFilterChange }: { dateFilter: DateFilter;
           )}
         </article>
         <article className="panel feed-panel">
-          <PanelTitle eyebrow="Audit trail" title="Activity feed" action="Audit log" href="#audit" />
-          {!summary.recentActivity.length ? <EmptyState title="No recent activity" detail="Account activity will appear here." /> : <div className="feed-list">{summary.recentActivity.slice(0, 6).map((activity) => <div className="feed-item" key={activity.id}><span className="feed-avatar">{activity.entity.slice(0, 1)}</span><div><strong>{activity.action.replaceAll("_", " ").toLowerCase()}</strong><small>{activity.entity} · {relativeTime(activity.timestamp)}</small></div></div>)}</div>}
+          <PanelTitle eyebrow="Latest recorded actions" title="Audit trail" action="View all" href="#audit" />
+          {!summary.recentActivity.length ? <EmptyState title="No recent activity" detail="Recorded financial and account actions will appear here." /> : <div className="feed-list">{summary.recentActivity.slice(0, 6).map((activity) => {
+            const actor = activity.actorName || activity.actorEmail || "System";
+            return <div className="feed-item" key={activity.id}>
+              <span className="feed-avatar" aria-hidden="true">{actorInitials(activity.actorName, activity.actorEmail)}</span>
+              <div className="feed-copy"><strong>{formatAuditAction(activity.action)}</strong><small>{actor} · {activity.entity}{activity.entityId ? ` #${activity.entityId}` : ""}</small></div>
+              <time dateTime={activity.timestamp} title={new Date(activity.timestamp).toLocaleString()}>{relativeTime(activity.timestamp)}</time>
+            </div>;
+          })}</div>}
         </article>
       </section>
     </main>
@@ -422,7 +470,7 @@ function OpeningBalanceModal({
   const [target, setTarget] = useState<"vendor" | "custody">("vendor");
   const [vendorId, setVendorId] = useState(initialVendorId);
   const [custodyId, setCustodyId] = useState("");
-  const [accounts, setAccounts] = useState<Array<{ id: string; name: string; balancePaise: string }>>([]);
+  const [accounts, setAccounts] = useState<Array<{ id: string; name: string; balancePaise: string; active?: boolean }>>([]);
   const [bankAccounts, setBankAccounts] = useState<Array<{ id: string; name: string; bankName: string; accountNoLast4: string }>>([]);
   const [singleKind, setSingleKind] = useState(initialSingleKind);
   const [singleDate, setSingleDate] = useState(dateInputValue(new Date()));
@@ -431,6 +479,7 @@ function OpeningBalanceModal({
   const [singleNote, setSingleNote] = useState("");
   const [singleBankAccountId, setSingleBankAccountId] = useState("");
   const [singleCustodyId, setSingleCustodyId] = useState("");
+  const [singleReceiptCustodyId, setSingleReceiptCustodyId] = useState("");
   const [singleReceivedBy, setSingleReceivedBy] = useState("Accounts");
   const [swapDate, setSwapDate] = useState(dateInputValue(new Date()));
   const [swapReceiptDate, setSwapReceiptDate] = useState(dateInputValue(new Date()));
@@ -438,8 +487,7 @@ function OpeningBalanceModal({
   const [swapReceipt, setSwapReceipt] = useState("");
   const [swapUtr, setSwapUtr] = useState("");
   const [swapBankAccountId, setSwapBankAccountId] = useState("");
-  const [swapOffice, setSwapOffice] = useState("");
-  const [swapHome, setSwapHome] = useState("");
+  const [swapAllocations, setSwapAllocations] = useState<Record<string, string>>({});
   const [swapSplitEnabled, setSwapSplitEnabled] = useState(true);
   const [swapNote, setSwapNote] = useState("Barter exchange");
   const [direction, setDirection] = useState<"TO_TAKE" | "TO_PAY">("TO_TAKE");
@@ -455,7 +503,7 @@ function OpeningBalanceModal({
 
   useEffect(() => {
     void Promise.allSettled([api("/api/custody"), api("/api/bank-accounts")]).then(([custodyResult, bankResult]) => {
-      if (custodyResult.status === "fulfilled") setAccounts(custodyResult.value.items);
+      if (custodyResult.status === "fulfilled") setAccounts(custodyResult.value.items.filter((account: { active?: boolean }) => account.active !== false));
       else setError(custodyResult.reason instanceof Error ? custodyResult.reason.message : "Unable to load cash ledgers");
       if (bankResult.status === "fulfilled") setBankAccounts(bankResult.value.items);
       else setBankAccountsWarning("Company bank accounts could not be loaded. You can still record the entry without linking one.");
@@ -510,13 +558,11 @@ function OpeningBalanceModal({
   const swapReceiptPaise = (() => {
     try { return swapReceipt ? amountToPaise(swapReceipt) : 0; } catch { return 0; }
   })();
-  const swapOfficePaise = (() => {
-    try { return swapOffice ? amountToPaise(swapOffice) : 0; } catch { return 0; }
-  })();
-  const swapHomePaise = (() => {
-    try { return swapHome ? amountToPaise(swapHome) : 0; } catch { return 0; }
-  })();
-  const swapSplitTotal = swapOfficePaise + swapHomePaise;
+  const cashAccounts = accounts.filter((account) => account.active !== false && !/cash pool/i.test(account.name));
+  const swapAllocationPaise = (custodyId: string) => {
+    try { return swapAllocations[custodyId] ? amountToPaise(swapAllocations[custodyId]) : 0; } catch { return 0; }
+  };
+  const swapSplitTotal = cashAccounts.reduce((total, account) => total + swapAllocationPaise(account.id), 0);
 
   async function submitSingle(event: FormEvent) {
     event.preventDefault();
@@ -546,6 +592,13 @@ function OpeningBalanceModal({
             vendorId, date: singleDate, amountPaise: singleAmountPaise,
             receivedBy: singleReceivedBy.trim() || "Accounts",
             purpose: singleNote.trim() || "Cash received from vendor", idempotencyKey,
+            ...(singleReceiptCustodyId ? {
+              distributions: [{
+                custodyId: singleReceiptCustodyId,
+                amountPaise: singleAmountPaise,
+                handedTo: singleReceivedBy.trim() || "Accounts",
+              }],
+            } : {}),
           }),
         });
       } else {
@@ -583,12 +636,6 @@ function OpeningBalanceModal({
       setError("Cash distribution cannot exceed the cash received.");
       return;
     }
-    const officeAccount = accounts.find((account) => /office/i.test(account.name));
-    const homeAccount = accounts.find((account) => /home/i.test(account.name));
-    if (swapSplitEnabled && ((swapOfficePaise > 0 && !officeAccount) || (swapHomePaise > 0 && !homeAccount))) {
-      setError("Office or Home cash ledger is unavailable.");
-      return;
-    }
     setSaving(true);
     try {
       await api("/api/exchanges", {
@@ -604,10 +651,9 @@ function OpeningBalanceModal({
               date: swapReceiptDate,
               receivedBy: "Accounts",
               idempotencyKey: crypto.randomUUID(),
-              distributions: swapSplitEnabled ? [
-                ...(officeAccount && swapOfficePaise > 0 ? [{ custodyId: officeAccount.id, amountPaise: swapOfficePaise, handedTo: "Office Custodian" }] : []),
-                ...(homeAccount && swapHomePaise > 0 ? [{ custodyId: homeAccount.id, amountPaise: swapHomePaise, handedTo: "Owner" }] : []),
-              ] : [],
+              distributions: swapSplitEnabled ? cashAccounts
+                .map((account) => ({ custodyId: account.id, amountPaise: swapAllocationPaise(account.id), handedTo: "Accounts" }))
+                .filter((distribution) => distribution.amountPaise > 0) : [],
             },
           } : {}),
         }),
@@ -669,7 +715,10 @@ function OpeningBalanceModal({
             <label>Amount (₹)<input aria-label="Amount (₹)" inputMode="decimal" value={singleAmount} onChange={(event) => setSingleAmount(event.target.value)} placeholder="e.g. 5000.00" required /></label>
             {singleKind === "BANK_PAYMENT" && <label>Company bank account (optional)<select value={singleBankAccountId} onChange={(event) => setSingleBankAccountId(event.target.value)}><option value="">{loadingAccounts ? "Loading bank accounts…" : "No bank account selected"}</option>{bankAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {account.bankName} •••• {account.accountNoLast4}</option>)}</select>{bankAccountsWarning && <small className="exchange-option-help">{bankAccountsWarning}</small>}</label>}
             {singleKind === "CASH_PAYMENT" && <label>Cash paid from<select value={singleCustodyId} onChange={(event) => setSingleCustodyId(event.target.value)} required><option value="">Select cash ledger</option>{accounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></label>}
-            {singleKind === "CASH_RECEIPT" && <label>Received by<input value={singleReceivedBy} onChange={(event) => setSingleReceivedBy(event.target.value)} required /></label>}
+            {singleKind === "CASH_RECEIPT" && <>
+              <label>Received by<input value={singleReceivedBy} onChange={(event) => setSingleReceivedBy(event.target.value)} required /></label>
+              <label>Cash received at<select value={singleReceiptCustodyId} onChange={(event) => setSingleReceiptCustodyId(event.target.value)}><option value="">Unallocated — assign later</option>{cashAccounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></label>
+            </>}
             {(singleKind === "BANK_PAYMENT" || singleKind === "VENDOR_BILL") && <label>{singleKind === "BANK_PAYMENT" ? "UTR / reference" : "Bill reference"}<input aria-label={singleKind === "BANK_PAYMENT" ? "UTR / reference" : "Bill reference"} value={singleReference} onChange={(event) => setSingleReference(event.target.value)} required={singleKind === "BANK_PAYMENT"} /></label>}
             {singleKind === "CASH_PAYMENT" && <label>Receipt / reference<input value={singleReference} onChange={(event) => setSingleReference(event.target.value)} /></label>}
             <label className="opening-note">Note / purpose<input value={singleNote} onChange={(event) => setSingleNote(event.target.value)} placeholder="Optional details" /></label>
@@ -688,10 +737,9 @@ function OpeningBalanceModal({
             <label>Cash received (₹)<input inputMode="decimal" value={swapReceipt} onChange={(event) => setSwapReceipt(event.target.value)} placeholder="Optional" /></label>
             <label>Purpose / note<input value={swapNote} onChange={(event) => setSwapNote(event.target.value)} /></label>
             {swapReceiptPaise > 0 && <>
-              <label className="opening-checkbox"><input type="checkbox" checked={swapSplitEnabled} onChange={(event) => setSwapSplitEnabled(event.target.checked)} /> Split cash into Office / Home now</label>
+              <label className="opening-checkbox"><input type="checkbox" checked={swapSplitEnabled} onChange={(event) => setSwapSplitEnabled(event.target.checked)} /> Allocate cash to custody ledgers now</label>
               {swapSplitEnabled && <>
-                <label>Office split (₹)<input inputMode="decimal" value={swapOffice} onChange={(event) => setSwapOffice(event.target.value)} /></label>
-                <label>Home split (₹)<input inputMode="decimal" value={swapHome} onChange={(event) => setSwapHome(event.target.value)} /></label>
+                {cashAccounts.map((account) => <label key={account.id}>Allocate to {account.name} (₹)<input inputMode="decimal" value={swapAllocations[account.id] ?? ""} onChange={(event) => setSwapAllocations((current) => ({ ...current, [account.id]: event.target.value }))} /></label>)}
                 <p className="opening-intro">Allocated {rupees(String(swapSplitTotal))} of {rupees(String(swapReceiptPaise))} · {rupees(String(swapReceiptPaise - swapSplitTotal))} remains unallocated.</p>
               </>}
             </>}
@@ -927,8 +975,7 @@ function ExchangeForm() {
   const [utr, setUtr] = useState("");
   const [purpose, setPurpose] = useState("Site expenses");
   const [received, setReceived] = useState("");
-  const [office, setOffice] = useState("");
-  const [home, setHome] = useState("");
+  const [receiptAllocations, setReceiptAllocations] = useState<Record<string, string>>({});
   const [receivedBy, setReceivedBy] = useState("Accounts");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -948,7 +995,7 @@ function ExchangeForm() {
       else failures.push("Could not load vendors.");
       if (bankAccountResult.status === "fulfilled") setBankAccounts(bankAccountResult.value.items);
       else setBankAccountsWarning("Company bank accounts could not be loaded. You can still record the transfer without linking one.");
-      if (custodyResult.status === "fulfilled") setCustodies(custodyResult.value.items);
+      if (custodyResult.status === "fulfilled") setCustodies(custodyResult.value.items.filter((custody: { name: string; active?: boolean }) => custody.active !== false && !/cash pool/i.test(custody.name)));
       else failures.push("Could not load custody accounts.");
       setOptionsError(failures.join(" "));
     }).finally(() => {
@@ -957,8 +1004,13 @@ function ExchangeForm() {
     return () => { cancelled = true; };
   }, []);
 
-  const receiptPaise = Number(received || 0) * 100;
-  const splitPaise = (Number(office || 0) + Number(home || 0)) * 100;
+  const receiptPaise = (() => {
+    try { return received ? amountToPaise(received) : 0; } catch { return 0; }
+  })();
+  const receiptAllocationPaise = (custodyId: string) => {
+    try { return receiptAllocations[custodyId] ? amountToPaise(receiptAllocations[custodyId]) : 0; } catch { return 0; }
+  };
+  const splitPaise = custodies.reduce((sum, custody) => sum + receiptAllocationPaise(custody.id), 0);
   const splitMatches = receiptPaise > 0 && splitPaise === receiptPaise;
   const cashWarning = receiptPaise >= 2000000;
 
@@ -970,27 +1022,24 @@ function ExchangeForm() {
       setError("Vendor, transfer amount and UTR are required.");
       return;
     }
+    if (received.trim() && receiptPaise <= 0) {
+      setError("Enter a valid cash received amount.");
+      return;
+    }
     if (receiptPaise > 0 && !splitMatches) {
-      setError("The Office and Home distribution split must equal the cash received.");
+      setError("Allocate the full cash receipt to one or more active cash ledgers.");
       return;
     }
-    const officeAccount = custodies.find((custody) => custody.name === "Office Cash Box");
-    const homeAccount = custodies.find((custody) => custody.name === "Home Custody");
-    if (receiptPaise > 0 && ((Number(office) > 0 && !officeAccount) || (Number(home) > 0 && !homeAccount))) {
-      setError("A required custody account is unavailable. Reload the page or contact an administrator.");
-      return;
-    }
-    const distributions = [
-      ...(officeAccount && Number(office) > 0 ? [{ custodyId: officeAccount.id, amountPaise: Number(office) * 100, handedTo: "Office Custodian" }] : []),
-      ...(homeAccount && Number(home) > 0 ? [{ custodyId: homeAccount.id, amountPaise: Number(home) * 100, handedTo: "Owner" }] : []),
-    ];
+    const distributions = custodies
+      .map((custody) => ({ custodyId: custody.id, amountPaise: receiptAllocationPaise(custody.id), handedTo: receivedBy.trim() || "Accounts" }))
+      .filter((distribution) => distribution.amountPaise > 0);
     try {
       await api("/api/exchanges", {
         method: "POST",
         body: JSON.stringify({
           vendorId,
           date,
-          amountPaise: Number(amount) * 100,
+          amountPaise: amountToPaise(amount),
           utr,
           ...(bankAccountId ? { bankAccountId } : {}),
           purpose,
@@ -1015,7 +1064,7 @@ function ExchangeForm() {
     <main className="workspace-main exchange-page">
       <header className="page-heading"><div><p className="eyebrow">Entry workflow</p><h1>New exchange</h1><p>Record the bank transfer and cash handover as separate linked legs.</p></div><a className="secondary-button" href="#exchanges">Cancel</a></header>
       <section className="panel exchange-form">
-        <div className="stepper"><span className="current"><b>01</b> Transfer</span><i /><span className={received ? "current" : ""}><b>02</b> Cash received</span><i /><span className={splitMatches ? "current" : ""}><b>03</b> Distribution</span></div>
+        <div className="stepper"><span className="current"><b>01</b> Transfer</span><i /><span className={received ? "current" : ""}><b>02</b> Cash received</span><i /><span className={splitMatches ? "current" : ""}><b>03</b> Custody</span></div>
         {error && <div className="inline-error" role="alert">{error}</div>}
         {optionsError && <div className="inline-error" role="alert">{optionsError}</div>}
         {message && <div className="inline-success" role="status">{message}</div>}
@@ -1032,14 +1081,13 @@ function ExchangeForm() {
           <hr />
           <p className="eyebrow">Cash received, if received now</p>
           <div className="form-grid">
-            <label>Cash received (₹)<input type="number" min="0" step="1" value={received} onChange={(event) => setReceived(event.target.value)} /></label>
+            <label>Cash received (₹)<input inputMode="decimal" value={received} onChange={(event) => setReceived(event.target.value)} placeholder="0.00" /></label>
             <label>Received by<input required={receiptPaise > 0} value={receivedBy} onChange={(event) => setReceivedBy(event.target.value)} /></label>
-            <label>Office distribution (₹)<input type="number" min="0" step="1" value={office} onChange={(event) => setOffice(event.target.value)} /></label>
-            <label>Home distribution (₹)<input type="number" min="0" step="1" value={home} onChange={(event) => setHome(event.target.value)} /></label>
+            {receiptPaise > 0 && custodies.map((custody) => <label key={custody.id}>Allocate to {custody.name} (₹)<input inputMode="decimal" value={receiptAllocations[custody.id] ?? ""} onChange={(event) => setReceiptAllocations((current) => ({ ...current, [custody.id]: event.target.value }))} placeholder="0.00" /></label>)}
           </div>
-          {receiptPaise > 0 && <div className={`split-check ${splitMatches ? "match" : "mismatch"}`}>{splitMatches ? "Distribution matches exactly" : `Remainder / mismatch: ${rupees(String(receiptPaise - splitPaise))}`}</div>}
+          {receiptPaise > 0 && <div className={`split-check ${splitMatches ? "match" : "mismatch"}`}>{splitMatches ? "Cash fully assigned to custody ledgers" : `Remainder / mismatch: ${rupees(String(receiptPaise - splitPaise))}`}</div>}
           <div className="distribution-progress"><div><span>Distribution progress</span><strong>{receiptPaise ? `${Math.min(100, Math.round(splitPaise / receiptPaise * 100))}%` : "Not started"}</strong></div><span className="progress-track"><i style={{ width: `${receiptPaise ? Math.min(100, splitPaise / receiptPaise * 100) : 0}%` }} /></span></div>
-          <div className="exchange-submit"><span>{receiptPaise > 0 && !splitMatches ? "Distribute the full receipt to continue." : "Entries are saved to the vendor ledger and audit trail."}</span><button className="primary-button" type="submit" disabled={receiptPaise > 0 && !splitMatches}>Review and save</button></div>
+          <div className="exchange-submit"><span>{receiptPaise > 0 && !splitMatches ? "Assign the full receipt to custody accounts to continue." : "Cash is recorded at the selected location(s) with pending custodian acknowledgement."}</span><button className="primary-button" type="submit" disabled={receiptPaise > 0 && (!splitMatches || !custodies.length)}>Review and save</button></div>
         </form>
       </section>
     </main>
@@ -1047,7 +1095,7 @@ function ExchangeForm() {
 }
 
 function CustodyPage({ cashRegister = false, userRole }: { cashRegister?: boolean; userRole?: UserRole }) {
-  const [accounts, setAccounts] = useState<Array<{ id: string; name: string; balancePaise: string }>>([]);
+  const [accounts, setAccounts] = useState<Array<{ id: string; name: string; balancePaise: string; active?: boolean }>>([]);
   const [entries, setEntries] = useState<Array<{
     id: string;
     date: string;
@@ -1055,8 +1103,12 @@ function CustodyPage({ cashRegister = false, userRole }: { cashRegister?: boolea
     custodyName: string;
     direction: "in" | "out";
     amountPaise: string;
+    runningPaise: string;
     reason: string;
     reference: string | null;
+    counterparty: string | null;
+    purpose: string | null;
+    note: string | null;
     handedTo: string | null;
     acknowledgement: string | null;
     state: string;
@@ -1077,7 +1129,7 @@ function CustodyPage({ cashRegister = false, userRole }: { cashRegister?: boolea
         api("/api/dashboard/summary"),
         api("/api/custody/entries"),
       ]);
-      setAccounts(custody.items);
+      setAccounts(custody.items.filter((account: { active?: boolean }) => account.active !== false));
       setSummary(dashboard);
       setEntries(ledger.items);
     } catch (caught) {
@@ -1121,13 +1173,17 @@ function CustodyPage({ cashRegister = false, userRole }: { cashRegister?: boolea
       return `"${text.replaceAll('"', '""')}"`;
     };
     const rows = [
-      ["Date", "Cash ledger", "Direction", "Amount (INR)", "Entry type", "Reference", "Handed to", "Acknowledgement", "Status"],
+      ["Date", "Cash ledger", "Direction", "Amount (INR)", "Balance after (INR)", "Entry type", "Counterparty", "Purpose", "Note", "Reference", "Acknowledgement", "Status"],
       ...visibleEntries.map((entry) => [
         new Date(entry.date).toISOString(),
         entry.custodyName,
         entry.direction === "in" ? "Cash in" : "Cash out",
         (Number(entry.amountPaise) / 100).toFixed(2),
+        (Number(entry.runningPaise) / 100).toFixed(2),
         entry.reason,
+        entry.counterparty,
+        entry.purpose,
+        entry.note,
         entry.reference,
         entry.handedTo,
         entry.acknowledgement,
@@ -1150,7 +1206,12 @@ function CustodyPage({ cashRegister = false, userRole }: { cashRegister?: boolea
         <div className="custody-card-grid">{accounts.map((account) => <article className="panel custody-card" key={account.id}><div className="custody-card-header"><span className="kpi-icon blue"><Wallet size={17} /></span></div><p>{account.name}</p><strong>{rupees(account.balancePaise)}</strong><small>Own ledger balance · acknowledged entries</small><button className="text-button" type="button" onClick={() => { setSelectedAccount(account.id); document.getElementById("custody-ledger-history")?.scrollIntoView({ behavior: "smooth" }); }}>View transactions <ArrowUpRight size={14} /></button></article>)}</div>
       )}
       <section id="custody-ledger-history" className="panel table-panel"><div className="list-toolbar"><PanelTitle eyebrow="Cash distribution ledger" title="Cash activity" /><div className="panel-actions"><label>Cash ledger<select aria-label="Filter cash ledger by account" value={selectedAccount} onChange={(event) => setSelectedAccount(event.target.value)}><option value="">All ledgers</option>{accounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></label><button className="secondary-button" type="button" onClick={exportEntries} disabled={!visibleEntries.length}>Download CSV</button></div></div>
-        {!visibleEntries.length ? <EmptyState title="No cash activity recorded" detail="Acknowledged distributions and other cash ledger movements will appear here." /> : <div className="vendor-table-wrap"><table className="data-table"><thead><tr><th>Date</th><th>Cash ledger</th><th>Movement</th><th>Amount</th><th>Entry / recipient</th><th>Status</th><th /></tr></thead><tbody>{visibleEntries.map((entry) => <tr key={entry.id}><td>{new Date(entry.date).toLocaleDateString("en-IN")}</td><td>{entry.custodyName}</td><td><span className={`entry-type ${entry.direction === "in" ? "receipt" : "transfer"}`}>{entry.direction === "in" ? "Cash in" : "Cash out"}</span></td><td className="amount-cell">{rupees(entry.amountPaise)}</td><td><strong>{entry.handedTo ?? entry.reason.replaceAll("_", " ")}</strong><small>{entry.acknowledgement ?? entry.reference ?? "—"}</small></td><td><span className="status-pill">{entry.state.replaceAll("_", " ").toLowerCase()}</span></td><td>{entry.state === "PENDING_ACKNOWLEDGEMENT" && entry.reason === "distribution" ? <button className="text-button" type="button" disabled={acknowledging === entry.id} onClick={() => void acknowledge(entry)}>{acknowledging === entry.id ? "Saving…" : "Acknowledge"}</button> : "—"}</td></tr>)}</tbody></table></div>}
+        {!visibleEntries.length ? <EmptyState title="No cash activity recorded" detail="Acknowledged distributions and other cash ledger movements will appear here." /> : <div className="vendor-table-wrap"><table className="data-table"><thead><tr><th>Date</th><th>Cash ledger</th><th>Movement</th><th>Amount</th><th>Balance after</th><th>Entry / recipient</th><th>Status</th><th /></tr></thead><tbody>{visibleEntries.map((entry) => {
+          const movementLabel = entry.direction === "in" ? "Cash in" : entry.reason === "custody-transfer" ? "Cash transfer" : "Cash out";
+          const counterparty = entry.counterparty ?? entry.handedTo ?? entry.reason.replaceAll("_", " ");
+          const details = [entry.purpose, entry.note, entry.acknowledgement ?? entry.reference].filter(Boolean).join(" · ");
+          return <tr key={entry.id}><td>{new Date(entry.date).toLocaleDateString("en-IN")}</td><td>{entry.custodyName}</td><td><span className={`entry-type ${entry.direction === "in" ? "receipt" : "transfer"}`}>{movementLabel}</span></td><td className="amount-cell">{rupees(entry.amountPaise)}</td><td className="amount-cell">{rupees(entry.runningPaise)}</td><td><strong>{counterparty}</strong><small>{details || "—"}</small></td><td><span className="status-pill">{entry.state.replaceAll("_", " ").toLowerCase()}</span></td><td>{entry.state === "PENDING_ACKNOWLEDGEMENT" && entry.reason === "distribution" ? <button className="text-button" type="button" disabled={acknowledging === entry.id} onClick={() => void acknowledge(entry)}>{acknowledging === entry.id ? "Saving…" : "Acknowledge"}</button> : "—"}</td></tr>;
+        })}</tbody></table></div>}
       </section>
       {transferOpen && <CashDistributionTransferModal accounts={accounts} unallocatedPaise={summary?.unallocatedPaise ?? "0"} userRole={userRole} onClose={() => setTransferOpen(false)} onSaved={async () => { setTransferOpen(false); setMessage("Cash ledger updated."); await loadCustody(); }} />}
     </main>
@@ -1164,42 +1225,44 @@ function CashDistributionTransferModal({
   onClose,
   onSaved,
 }: {
-  accounts: Array<{ id: string; name: string; balancePaise: string }>;
+  accounts: Array<{ id: string; name: string; balancePaise: string; active?: boolean }>;
   unallocatedPaise: string;
   userRole?: UserRole;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
   const [tab, setTab] = useState<"split" | "transfer">("transfer");
-  const office = accounts.find((account) => /office/i.test(account.name));
-  const home = accounts.find((account) => /home/i.test(account.name));
-  const [direction, setDirection] = useState<"home-office" | "office-home">("home-office");
+  const cashAccounts = accounts.filter((account) => account.active !== false && !/cash pool/i.test(account.name));
+  const home = cashAccounts.find((account) => /home/i.test(account.name));
+  const office = cashAccounts.find((account) => /office/i.test(account.name));
+  const [fromCustodyId, setFromCustodyId] = useState("");
+  const [toCustodyId, setToCustodyId] = useState("");
+  const [destinationMode, setDestinationMode] = useState<"custody" | "external">("custody");
+  const [externalDestination, setExternalDestination] = useState("");
+  const [purpose, setPurpose] = useState("");
   const [amount, setAmount] = useState("");
   const [date, setDate] = useState(dateInputValue(new Date()));
   const [note, setNote] = useState("");
-  const [officeSplit, setOfficeSplit] = useState("");
-  const [homeSplit, setHomeSplit] = useState("");
+  const [splitAllocations, setSplitAllocations] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const source = direction === "home-office" ? home : office;
-  const destination = direction === "home-office" ? office : home;
+  const source = cashAccounts.find((account) => account.id === fromCustodyId) ?? home ?? office ?? cashAccounts[0];
+  const destination = cashAccounts.find((account) => account.id === toCustodyId && account.id !== source?.id)
+    ?? cashAccounts.find((account) => account.id !== source?.id);
   const amountPaise = (() => {
     try { return amount === "" ? 0 : amountToPaise(amount); } catch { return 0; }
   })();
-  const officeSplitPaise = (() => {
-    try { return officeSplit === "" ? 0 : amountToPaise(officeSplit); } catch { return 0; }
-  })();
-  const homeSplitPaise = (() => {
-    try { return homeSplit === "" ? 0 : amountToPaise(homeSplit); } catch { return 0; }
-  })();
-  const splitTotal = officeSplitPaise + homeSplitPaise;
+  const splitAmountPaise = (custodyId: string) => {
+    try { return splitAllocations[custodyId] ? amountToPaise(splitAllocations[custodyId]) : 0; } catch { return 0; }
+  };
+  const splitTotal = cashAccounts.reduce((total, account) => total + splitAmountPaise(account.id), 0);
   const splitRemaining = BigInt(unallocatedPaise) - BigInt(splitTotal);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     setError("");
-    if (!source || !destination) {
-      setError("Office and Home cash ledgers must both be available before recording a transfer.");
+    if (!source) {
+      setError("Select an active source cash ledger.");
       return;
     }
 
@@ -1207,8 +1270,12 @@ function CashDistributionTransferModal({
       setError("Enter a transfer amount greater than zero.");
       return;
     }
-    if (BigInt(source.balancePaise) < BigInt(amountPaise)) {
-      setError(`The transfer exceeds the ${source.name} balance.`);
+    if (destinationMode === "custody" && (!destination || destination.id === source.id)) {
+      setError("Choose a destination cash ledger different from the source.");
+      return;
+    }
+    if (destinationMode === "external" && (!externalDestination.trim() || !purpose.trim())) {
+      setError("Enter the place or person receiving the cash and its purpose.");
       return;
     }
     setSaving(true);
@@ -1217,7 +1284,9 @@ function CashDistributionTransferModal({
         method: "POST",
         body: JSON.stringify({
           fromCustodyId: source.id,
-          toCustodyId: destination.id,
+          ...(destinationMode === "custody"
+            ? { toCustodyId: destination?.id }
+            : { externalDestination: externalDestination.trim(), purpose: purpose.trim() }),
           amountPaise,
           date,
           note: note || undefined,
@@ -1236,21 +1305,16 @@ function CashDistributionTransferModal({
     event.preventDefault();
     setError("");
     if (splitTotal <= 0) {
-      setError("Enter an amount to allocate to Office or Home.");
+      setError("Enter an amount to allocate to a cash ledger.");
       return;
     }
     if (splitRemaining < 0n) {
       setError("The split exceeds the unallocated cash pool.");
       return;
     }
-    if ((officeSplitPaise > 0 && !office) || (homeSplitPaise > 0 && !home)) {
-      setError("The selected Office or Home cash ledger is unavailable.");
-      return;
-    }
-    const allocations = [
-      ...(office && officeSplitPaise > 0 ? [{ custodyId: office.id, amountPaise: officeSplitPaise }] : []),
-      ...(home && homeSplitPaise > 0 ? [{ custodyId: home.id, amountPaise: homeSplitPaise }] : []),
-    ];
+    const allocations = cashAccounts
+      .map((account) => ({ custodyId: account.id, amountPaise: splitAmountPaise(account.id) }))
+      .filter((allocation) => allocation.amountPaise > 0);
     setSaving(true);
     try {
       await api("/api/cash-pool/split", {
@@ -1269,13 +1333,12 @@ function CashDistributionTransferModal({
     <div className="modal-backdrop" role="presentation">
       <section className="modal-panel cash-transfer-modal" role="dialog" aria-modal="true" aria-labelledby="cash-transfer-title">
         <div className="panel-heading"><h2 id="cash-transfer-title">Cash Distribution &amp; Transfers</h2><button className="icon-button" type="button" aria-label="Close" onClick={onClose}><X size={18} /></button></div>
-        <div className="ledger-tabs"><button type="button" className={tab === "split" ? "active" : ""} onClick={() => setTab("split")}>Split Unallocated Pool</button><button type="button" className={tab === "transfer" ? "active" : ""} onClick={() => setTab("transfer")}>⇄ Transfer: Office ↔ Home</button></div>
+        <div className="ledger-tabs"><button type="button" className={tab === "split" ? "active" : ""} onClick={() => setTab("split")}>Split Unallocated Pool</button><button type="button" className={tab === "transfer" ? "active" : ""} onClick={() => setTab("transfer")}>Cash Movement</button></div>
         {tab === "split" ? (
           <form className="cash-transfer-form" onSubmit={submitSplit}>
-            <p className="cash-transfer-intro">Allocate existing unallocated receipts to Office or Home. The receipt ledger and cash destinations are updated together.</p>
+            <p className="cash-transfer-intro">Allocate unassigned receipts to any active cash ledger. The original receipt and each custody entry remain linked.</p>
             <aside className="cash-transfer-preview"><p>Available unallocated pool</p><strong>{rupees(unallocatedPaise)}</strong></aside>
-            <label>Allocate to Office (₹)<input inputMode="decimal" value={officeSplit} onChange={(event) => setOfficeSplit(event.target.value)} placeholder="0.00" /></label>
-            <label>Allocate to Home (₹)<input inputMode="decimal" value={homeSplit} onChange={(event) => setHomeSplit(event.target.value)} placeholder="0.00" /></label>
+            {cashAccounts.map((account) => <label key={account.id}>Allocate to {account.name} (₹)<input inputMode="decimal" value={splitAllocations[account.id] ?? ""} onChange={(event) => setSplitAllocations((current) => ({ ...current, [account.id]: event.target.value }))} placeholder="0.00" /></label>)}
             <label>Date Cash Distributed<input type="date" max={dateInputValue(new Date())} value={date} onChange={(event) => setDate(event.target.value)} /></label>
             <aside className={`cash-transfer-preview ${splitRemaining < 0n ? "invalid" : ""}`}><p>Allocation preview</p><ol><li>Total to allocate <b>{rupees(String(splitTotal))}</b></li><li>Remaining unallocated <b>{rupees(String(splitRemaining > 0n ? splitRemaining : 0n))}</b></li></ol></aside>
             {error && <p className="opening-error" role="alert">{error}</p>}
@@ -1283,17 +1346,21 @@ function CashDistributionTransferModal({
           </form>
         ) : (
           <form className="cash-transfer-form" onSubmit={submit}>
-            <p className="cash-transfer-intro">Move already-distributed cash between Home and Office. Both books are updated automatically—recorded as paid out in the source ledger and received in the destination ledger.</p>
-            <div className="cash-transfer-directions">
-              <button type="button" className={direction === "home-office" ? "selected" : ""} onClick={() => setDirection("home-office")}><strong>Home&nbsp; → &nbsp;Office</strong><small>{home ? `${home.name} balance: ${rupees(home.balancePaise)}` : "Home ledger unavailable"}</small></button>
-              <button type="button" className={direction === "office-home" ? "selected" : ""} onClick={() => setDirection("office-home")}><strong>Office&nbsp; → &nbsp;Home</strong><small>{office ? `${office.name} balance: ${rupees(office.balancePaise)}` : "Office ledger unavailable"}</small></button>
-            </div>
+            <p className="cash-transfer-intro">Record every dated cash movement from its source. Ledger-to-ledger moves create matching debit and credit entries; cash spent or handed elsewhere creates a named outgoing entry.</p>
+            <label>Cash paid from<select aria-label="Cash paid from" value={source?.id ?? ""} onChange={(event) => setFromCustodyId(event.target.value)} required><option value="" disabled>Select source ledger</option>{cashAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {rupees(account.balancePaise)}</option>)}</select></label>
+            <label>Movement type<select aria-label="Movement type" value={destinationMode} onChange={(event) => setDestinationMode(event.target.value as "custody" | "external")}><option value="custody">Move to another cash ledger</option><option value="external">Pay / hand cash to a place or person</option></select></label>
+            {destinationMode === "custody" ? (
+              <label>Cash received at<select aria-label="Cash received at" value={destination?.id ?? ""} onChange={(event) => setToCustodyId(event.target.value)} required><option value="" disabled>Select destination ledger</option>{cashAccounts.filter((account) => account.id !== source?.id).map((account) => <option value={account.id} key={account.id}>{account.name} · {rupees(account.balancePaise)}</option>)}</select></label>
+            ) : <>
+              <label>Paid / handed to<input value={externalDestination} onChange={(event) => setExternalDestination(event.target.value)} placeholder="e.g. site supervisor, supplier, project site" required /></label>
+              <label>Purpose<input value={purpose} onChange={(event) => setPurpose(event.target.value)} placeholder="e.g. wages, supplies, site expenses" required /></label>
+            </>}
             <label>Amount to Pay (₹)<input inputMode="decimal" value={amount} onChange={(event) => setAmount(event.target.value)} placeholder="e.g. 2000" /></label>
             <label>Date Cash Paid / Sent<input type="date" max={dateInputValue(new Date())} value={date} onChange={(event) => setDate(event.target.value)} /></label>
-            <label className="cash-transfer-note">Note (Optional)<input value={note} onChange={(event) => setNote(event.target.value)} placeholder="e.g. Cash sent from Home to Office" /></label>
-            <aside className="cash-transfer-preview"><p>Automatic Ledger Entries Created:</p><ol><li>{source?.name ?? "Source"} Books: <strong>Cash Sent to {destination?.name ?? "destination"}</strong><b className="cash-out">−{rupees(String(amountPaise))}</b></li><li>{destination?.name ?? "Destination"} Books: <strong>Cash Received from {source?.name ?? "source"}</strong><b className="cash-in">+{rupees(String(amountPaise))}</b></li></ol></aside>
+            <label className="cash-transfer-note">Note (Optional)<input value={note} onChange={(event) => setNote(event.target.value)} placeholder="Add supporting details" /></label>
+            <aside className="cash-transfer-preview"><p>{destinationMode === "custody" ? "Automatic paired ledger entries:" : "Cash-out ledger entry:"}</p><ol><li>{source?.name ?? "Source"} Books: <strong>{destinationMode === "custody" ? `Cash sent to ${destination?.name ?? "destination"}` : `Cash paid to ${externalDestination || "recipient"}${purpose ? ` · ${purpose}` : ""}`}</strong><b className="cash-out">−{rupees(String(amountPaise))}</b></li>{destinationMode === "custody" && <li>{destination?.name ?? "Destination"} Books: <strong>Cash received from {source?.name ?? "source"}</strong><b className="cash-in">+{rupees(String(amountPaise))}</b></li>}</ol></aside>
             {error && <p className="opening-error" role="alert">{error}</p>}
-            <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit" disabled={saving || userRole === "CEO"}>{saving ? "Saving…" : "Record Transfer"}</button></div>
+            <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit" disabled={saving || userRole === "CEO" || !cashAccounts.length || (destinationMode === "custody" && cashAccounts.length < 2)}>{saving ? "Saving…" : destinationMode === "custody" ? "Record Transfer" : "Record Cash Out"}</button></div>
           </form>
         )}
       </section>
@@ -1322,6 +1389,83 @@ function ExchangesPage({ dateFilter, onDateFilterChange }: { dateFilter: DateFil
       {error && <div className="inline-error" role="alert">{error}</div>}
       <section className="panel table-panel"><div className="list-toolbar"><label className="inline-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search vendor, UTR or type" /></label><DateRangeControl value={dateFilter} onChange={onDateFilterChange} /></div>
         {loading ? <div className="list-skeleton"><div /><div /><div /></div> : !filtered.length ? <EmptyState title={query ? "No entries match" : `No exchanges for ${dateFilter.label.toLowerCase()}`} detail={query ? "Try another search." : "Choose a wider date range or create a new exchange."} action="New exchange" href="#exchange" /> : <div className="recent-table"><div className="recent-table-head"><span>Date</span><span>Vendor</span><span>Type</span><span>Amount</span><span>Status</span></div>{filtered.map((entry) => <a className="recent-table-row" href={`#vendor/${entry.vendorId}`} key={entry.id}><span>{new Date(entry.date).toLocaleDateString("en-IN")}</span><strong>{entry.vendorName}</strong><span className={`entry-type ${entry.type.toLowerCase()}`}>{entry.type}</span><strong className="amount-cell">{rupees(entry.amountPaise)}</strong><span className="status-pill">{entry.state.replaceAll("_", " ").toLowerCase()}</span></a>)}</div>}
+      </section>
+    </main>
+  );
+}
+
+function AuditLogPage() {
+  const [data, setData] = useState<AuditResponse>();
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [page, setPage] = useState(1);
+  const [reloadToken, setReloadToken] = useState(0);
+  const [filters, setFilters] = useState({ search: "", action: "", entity: "", from: "", to: "" });
+  const [draft, setDraft] = useState(filters);
+
+  useEffect(() => {
+    let active = true;
+    const query = new URLSearchParams({ page: String(page), pageSize: "25" });
+    for (const [key, value] of Object.entries(filters)) {
+      if (value) query.set(key, value);
+    }
+    setLoading(true);
+    api(`/api/audit?${query}`)
+      .then((result: AuditResponse) => { if (active) { setData(result); setError(""); } })
+      .catch((caught) => { if (active) setError(caught instanceof Error ? caught.message : "Unable to load audit history"); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [filters, page, reloadToken]);
+
+  function applyFilters(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setPage(1);
+    setFilters({ ...draft });
+  }
+
+  function clearFilters() {
+    const empty = { search: "", action: "", entity: "", from: "", to: "" };
+    setDraft(empty);
+    setFilters(empty);
+    setPage(1);
+  }
+
+  return (
+    <main className="workspace-main audit-page">
+      <header className="page-heading">
+        <div><p className="eyebrow">Control · Audit trail</p><h1>Audit log</h1><p>Search the recorded financial and account actions, including who made each change and its before-and-after details.</p></div>
+      </header>
+      {error && data && <div className="inline-error" role="alert">{error}</div>}
+      <section className="panel audit-panel">
+        <form className="audit-filters" onSubmit={applyFilters}>
+          <label className="inline-search"><Search size={16} /><input aria-label="Search audit log" value={draft.search} onChange={(event) => setDraft((current) => ({ ...current, search: event.target.value }))} placeholder="Search action, record, person…" /></label>
+          <label>Action<select aria-label="Filter audit log by action" value={draft.action} onChange={(event) => setDraft((current) => ({ ...current, action: event.target.value }))}><option value="">All actions</option>{(data?.filters.actions ?? []).map((action) => <option key={action} value={action}>{formatAuditAction(action)}</option>)}</select></label>
+          <label>Record type<select aria-label="Filter audit log by record type" value={draft.entity} onChange={(event) => setDraft((current) => ({ ...current, entity: event.target.value }))}><option value="">All record types</option>{(data?.filters.entities ?? []).map((entity) => <option key={entity} value={entity}>{entity}</option>)}</select></label>
+          <label>From<input type="date" aria-label="Audit log from date" value={draft.from} max={draft.to || undefined} onChange={(event) => setDraft((current) => ({ ...current, from: event.target.value }))} /></label>
+          <label>To<input type="date" aria-label="Audit log to date" value={draft.to} min={draft.from || undefined} onChange={(event) => setDraft((current) => ({ ...current, to: event.target.value }))} /></label>
+          <div className="audit-filter-actions"><button className="primary-button" type="submit">Apply filters</button><button className="text-button" type="button" onClick={clearFilters}>Clear</button></div>
+        </form>
+        <div className="audit-results-heading"><div><strong>{loading ? "Loading audit records…" : `${data?.total ?? 0} recorded actions`}</strong><span>Entries are ordered newest first and cannot be changed here.</span></div></div>
+        {loading ? <div className="list-skeleton"><div /><div /><div /></div> : !data ? <section className="audit-load-error" role="alert"><strong>Could not load audit records</strong><p>{error || "Audit history is unavailable."}</p><button className="secondary-button" type="button" onClick={() => setReloadToken((current) => current + 1)}>Retry</button></section> : !data.items.length ? <EmptyState title="No audit records found" detail="Try changing the search or filters to find recorded activity." action="Clear filters" onAction={clearFilters} /> : (
+          <div className="vendor-table-wrap">
+            <table className="data-table audit-table">
+              <thead><tr><th>Time</th><th>Action</th><th>Record</th><th>Actor</th><th>Change details</th></tr></thead>
+              <tbody>{data.items.map((entry) => (
+                <tr key={entry.id}>
+                  <td><time dateTime={entry.timestamp}>{new Date(entry.timestamp).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}</time></td>
+                  <td><strong>{formatAuditAction(entry.action)}</strong><small>{entry.action}</small></td>
+                  <td><strong>{entry.entity}</strong><small>{entry.entityId ?? "No record ID"}</small></td>
+                  <td><strong>{entry.actorName ?? (entry.userId ? "Unknown user" : "System / public action")}</strong><small>{entry.actorEmail ?? entry.actorRole ?? "No signed-in actor"}</small></td>
+                  <td><details className="audit-change-details"><summary>View details</summary><div className="audit-change-grid"><section><strong>Before</strong><pre>{prettyAuditJson(entry.beforeJson)}</pre></section><section><strong>After</strong><pre>{prettyAuditJson(entry.afterJson)}</pre></section></div><small>{entry.ip ? `IP address: ${entry.ip}` : "IP address not recorded"}</small></details></td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        )}
+        {data && data.totalPages > 1 && <nav className="audit-pagination" aria-label="Audit log pages">
+          <span>Page {data.page} of {data.totalPages}</span>
+          <div><button className="secondary-button" type="button" disabled={page <= 1 || loading} onClick={() => setPage((current) => current - 1)}>Previous</button><button className="secondary-button" type="button" disabled={page >= data.totalPages || loading} onClick={() => setPage((current) => current + 1)}>Next</button></div>
+        </nav>}
       </section>
     </main>
   );
@@ -1650,7 +1794,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   else if (route === "approvals") content = <PendingFeaturePage title="Approvals" eyebrow="Control" detail="Review adjustment, reversal and cash-count requests." />;
   else if (route === "day-close") content = <PendingFeaturePage title="Day close" eyebrow="Control" detail="Reconcile physical cash counts and close the day." />;
   else if (route === "reports") content = <PendingFeaturePage title="Reports" eyebrow="Control" detail="Generate vendor statements and reconciliation reports." />;
-  else if (route === "audit") content = <PendingFeaturePage title="Audit log" eyebrow="Control" detail="Review append-only actions recorded in the ledger." />;
+  else if (route === "audit") content = <AuditLogPage />;
   else if (route === "users") content = <UserManagement currentUserId={user?.id ?? ""} />;
   else if (route === "settings") content = <PendingFeaturePage title="Settings" eyebrow="Admin" detail="Configure ledger rules, alerts and thresholds." />;
   else content = <Dashboard dateFilter={dateFilter} onDateFilterChange={setDateFilter} />;

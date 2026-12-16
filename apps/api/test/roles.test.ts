@@ -25,6 +25,18 @@ describe("server role permissions", () => {
     expect(invalid.status).toBe(400);
   });
 
+  it("protects the audit log and validates its date and pagination filters", async () => {
+    const unauthenticated = await request(app).get("/audit");
+    const invalidDate = await request(app).get("/audit?from=2026-02-31").set("x-test-role", "OWNER");
+    const reversedRange = await request(app).get("/audit?from=2026-03-02&to=2026-03-01").set("x-test-role", "OWNER");
+    const invalidPage = await request(app).get("/audit?page=0").set("x-test-role", "OWNER");
+
+    expect(unauthenticated.status).toBe(401);
+    expect(invalidDate.status).toBe(400);
+    expect(reversedRange.status).toBe(400);
+    expect(invalidPage.status).toBe(400);
+  });
+
   it("requires a valid transfer and rejects forbidden fields", async () => {
     const response = await request(app).post("/transfers").set("x-test-role", "OWNER").send({ amountPaise: -1 });
     expect(response.status).toBe(400);
@@ -41,6 +53,28 @@ describe("server role permissions", () => {
       distributions: [{ custodyId: "office", amountPaise: 1600000, handedTo: "Custodian" }, { custodyId: "home", amountPaise: 500000, handedTo: "Custodian" }],
     });
     expect(response.status).toBe(400);
+  });
+
+  it("requires a valid destination and purpose for custody cash movements", async () => {
+    const base = {
+      fromCustodyId: "office",
+      amountPaise: 10000,
+      date: "2026-12-10",
+      idempotencyKey: "00000000-0000-4000-8000-000000000010",
+    };
+    const missingDestination = await request(app).post("/custody/transfers").set("x-test-role", "ACCOUNTS").send(base);
+    const missingPurpose = await request(app).post("/custody/transfers").set("x-test-role", "ACCOUNTS").send({
+      ...base,
+      externalDestination: "Project Site A",
+    });
+    const sameCustody = await request(app).post("/custody/transfers").set("x-test-role", "ACCOUNTS").send({
+      ...base,
+      toCustodyId: "office",
+    });
+
+    expect(missingDestination.status).toBe(400);
+    expect(missingPurpose.status).toBe(400);
+    expect(sameCustody.status).toBe(400);
   });
 
   it("validates manual vendor entries and unallocated cash splits", async () => {
