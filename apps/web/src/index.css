@@ -683,3 +683,35 @@ body { background: var(--canvas); color: var(--ink); }
 .cash-transfer-preview.invalid{border-color:#b42318;background:color-mix(in srgb,#b42318 7%,var(--surface))}
 @media(max-width:900px){.vendor-accounting-summary{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:700px){.vendor-accounting-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.vendor-accounting-summary article{padding:10px}.vendor-accounting-summary article strong{font-size:14px}}
+.cash-ledger-position{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:14px;padding:14px;box-shadow:none}
+.cash-ledger-position div{display:grid;gap:5px;min-width:0}
+.cash-ledger-position span,.transit-list small,.approval-note{color:var(--muted);font-size:10px}
+.cash-ledger-position strong{font-size:16px;font-variant-numeric:tabular-nums}
+.cash-ledger-date-filter{display:flex;gap:8px}
+.cash-ledger-date-filter label{display:grid;gap:3px;color:var(--muted);font-size:9px}
+.cash-ledger-date-filter input{height:30px;max-width:145px;padding:0 6px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink);font:inherit;font-size:10px}
+.transit-panel{margin-bottom:14px;padding:15px;box-shadow:none}
+.transit-list{display:grid;gap:8px}
+.transit-list article{display:grid;grid-template-columns:minmax(100px,.7fr) minmax(150px,1.5fr) auto auto;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--line);font-size:10px}
+.transit-list article>div:first-child,.transit-list article>div:nth-child(2){display:grid;gap:4px;min-width:0}
+.transit-list article strong{overflow-wrap:anywhere}
+.transit-actions{display:flex;gap:6px;align-items:center}
+.transit-actions .secondary-button{min-height:30px;padding:0 8px;font-size:9px}
+.cash-ledger-pagination{display:flex;align-items:center;justify-content:space-between;padding:12px 15px;border-top:1px solid var(--line);color:var(--muted);font-size:10px}
+.cash-ledger-pagination>div{display:flex;gap:6px}
+.cash-ledger-pagination .secondary-button{min-height:30px;font-size:9px}
+.reversal-approval-panel{padding-bottom:12px}
+.reversal-approval-list{display:grid;padding:0 16px}
+.reversal-approval-list article{display:grid;grid-template-columns:minmax(130px,.7fr) minmax(200px,1.5fr) auto;align-items:center;gap:14px;padding:14px 0;border-bottom:1px solid var(--line);font-size:11px}
+.reversal-approval-list article>div:first-child,.reversal-approval-list article>div:nth-child(2){display:grid;gap:5px;min-width:0}
+.reversal-approval-list article small{color:var(--muted);overflow-wrap:anywhere;font-size:9px}
+.reversal-approval-actions{display:flex;gap:7px}
+.reversal-approval-actions .primary-button,.reversal-approval-actions .secondary-button{min-height:32px;padding:0 9px;font-size:9px}
+.approval-note{margin:12px 16px 0;line-height:1.5}
+@media(max-width:700px){
+ .cash-ledger-position{gap:7px;padding:11px}.cash-ledger-position span{font-size:9px}.cash-ledger-position strong{font-size:13px}
+ .cash-ledger-date-filter{width:100%;order:2}.cash-ledger-date-filter label{flex:1}.cash-ledger-date-filter input{width:100%;max-width:none}
+ .transit-panel{padding:12px}.transit-list article{grid-template-columns:1fr 1fr;gap:8px}.transit-actions{grid-column:1/-1}.transit-actions button{flex:1}
+ .cash-ledger-table-wrap{overflow:visible}.cash-ledger-table,.cash-ledger-table tbody{display:block;width:100%;white-space:normal}.cash-ledger-table thead{display:none}.cash-ledger-table tbody tr{display:grid;grid-template-columns:1fr 1fr;gap:7px;padding:12px;border-top:1px solid var(--line)}.cash-ledger-table td{display:grid;gap:4px;min-width:0!important;height:auto;padding:2px!important;border:0!important;white-space:normal;overflow-wrap:anywhere;font-size:10px}.cash-ledger-table td::before{content:attr(data-label);color:var(--muted);font-size:8px;font-weight:750;text-transform:uppercase;letter-spacing:.04em}.cash-ledger-table td:nth-child(2){display:none}.cash-ledger-table td:nth-child(6){grid-column:1/-1}.cash-ledger-table td:nth-child(8){grid-column:1/-1}.cash-ledger-table td:nth-child(6) small{white-space:normal;overflow-wrap:anywhere}.cash-ledger-pagination{padding:10px}
+ .reversal-approval-list{padding:0 12px}.reversal-approval-list article{grid-template-columns:1fr;gap:9px}.reversal-approval-actions{width:100%}.reversal-approval-actions button{flex:1}
+}

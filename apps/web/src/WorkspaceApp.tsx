@@ -1117,7 +1117,26 @@ function CustodyPage({ cashRegister = false, userRole, focusLedger }: { cashRegi
     handedTo: string | null;
     acknowledgement: string | null;
     state: string;
+    userName?: string | null;
+    sourceLots?: Array<{ lotId: string; amountPaise: string; sourceLabel: string; vendorName: string | null; utr: string }>;
   }>>([]);
+  const [inTransit, setInTransit] = useState<Array<{
+    id: string;
+    movementId: string;
+    sourceType: string;
+    date: string;
+    amountPaise: string;
+    purpose: string | null;
+    counterpartySnapshot: string | null;
+    fromAccount: string | null;
+    sourceLots: Array<{ vendorName: string | null; sourceLabel: string }>;
+  }>>([]);
+  const [ledgerOpeningPaise, setLedgerOpeningPaise] = useState("0");
+  const [ledgerClosingPaise, setLedgerClosingPaise] = useState("0");
+  const [ledgerFrom, setLedgerFrom] = useState("");
+  const [ledgerTo, setLedgerTo] = useState("");
+  const [ledgerPage, setLedgerPage] = useState(1);
+  const [ledgerTotal, setLedgerTotal] = useState(0);
   const [summary, setSummary] = useState<Summary>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -1126,30 +1145,70 @@ function CustodyPage({ cashRegister = false, userRole, focusLedger }: { cashRegi
   const [message, setMessage] = useState("");
   const [transferOpen, setTransferOpen] = useState(false);
   const [transferSourceId, setTransferSourceId] = useState("");
+  const [returnPayment, setReturnPayment] = useState<{ id: string; amountPaise: string }>();
   const loadCustody = useCallback(async () => {
     try {
       setLoading(true);
       setError("");
-      const [custody, dashboard, ledger] = await Promise.all([
-        api("/api/custody"),
-        api("/api/dashboard/summary"),
-        api("/api/custody/entries"),
-      ]);
-      const activeAccounts = custody.items.filter((account: { active?: boolean }) => account.active !== false);
-      const focusedAccount = focusLedger
-        ? activeAccounts.find((account: { name: string }) => focusLedger === "home" ? /home/i.test(account.name) : /office/i.test(account.name))
-        : undefined;
-      if (focusLedger && !focusedAccount) throw new Error(`${focusLedger === "home" ? "Home Custody" : "Office Cash Box"} ledger is unavailable.`);
-      setAccounts(activeAccounts);
-      if (focusedAccount) setSelectedAccount(focusedAccount.id);
-      setSummary(dashboard);
-      setEntries(ledger.items);
+      if (focusLedger) {
+        const [cashLedger, dashboard] = await Promise.all([
+          api("/api/cash-ledger/accounts"),
+          api("/api/dashboard/summary"),
+        ]);
+        const activeAccounts = cashLedger.items.filter((account: { active?: boolean }) => account.active !== false);
+        const focusedAccount = activeAccounts.find((account: { name: string }) =>
+          focusLedger === "home" ? /home/i.test(account.name) : /office/i.test(account.name),
+        );
+        if (!focusedAccount) throw new Error(`${focusLedger === "home" ? "Home Custody" : "Office Cash Box"} ledger is unavailable.`);
+        setAccounts(activeAccounts);
+        setSelectedAccount(focusedAccount.id);
+        setSummary(dashboard);
+        const params = new URLSearchParams({ page: String(ledgerPage), pageSize: "50" });
+        if (ledgerFrom) params.set("from", ledgerFrom);
+        if (ledgerTo) params.set("to", ledgerTo);
+        const ledger = await api(`/api/cash-ledger/accounts/${encodeURIComponent(focusedAccount.id)}/entries?${params}`);
+        setEntries(ledger.items.map((entry: any) => ({
+          id: entry.id,
+          date: entry.date,
+          custodyId: focusedAccount.id,
+          custodyName: focusedAccount.name,
+          direction: entry.direction,
+          amountPaise: entry.amountPaise,
+          runningPaise: entry.runningPaise,
+          reason: entry.type,
+          reference: entry.reversesId,
+          counterparty: entry.counterparty,
+          purpose: entry.purpose,
+          note: null,
+          handedTo: null,
+          acknowledgement: null,
+          state: entry.state,
+          userName: entry.userName,
+          sourceLots: entry.sourceLots,
+        })));
+        setInTransit(ledger.inTransit);
+        setLedgerOpeningPaise(ledger.openingBalancePaise);
+        setLedgerClosingPaise(ledger.closingBalancePaise);
+        setLedgerTotal(ledger.total);
+      } else {
+        const [custody, dashboard, ledger] = await Promise.all([
+          api("/api/custody"),
+          api("/api/dashboard/summary"),
+          api("/api/custody/entries"),
+        ]);
+        const activeAccounts = custody.items.filter((account: { active?: boolean }) => account.active !== false);
+        setAccounts(activeAccounts);
+        setSummary(dashboard);
+        setEntries(ledger.items);
+        setInTransit([]);
+        setLedgerTotal(ledger.items.length);
+      }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Unable to load custody data");
     } finally {
       setLoading(false);
     }
-  }, [focusLedger]);
+  }, [focusLedger, ledgerFrom, ledgerPage, ledgerTo]);
   useEffect(() => { void loadCustody(); }, [loadCustody]);
   const title = cashRegister ? "Cash register" : focusLedger === "home" ? "Home Custody" : focusLedger === "office" ? "Office Cash Box" : "Custody accounts";
   if (loading) return <main className="workspace-main"><div className="list-skeleton"><div /><div /><div /></div></main>;
@@ -1157,6 +1216,7 @@ function CustodyPage({ cashRegister = false, userRole, focusLedger }: { cashRegi
   const cashTotal = accounts.reduce((sum, account) => sum + BigInt(account.balancePaise), 0n);
   const displayedAccounts = focusLedger ? accounts.filter((account) => account.id === selectedAccount) : accounts;
   const visibleEntries = entries.filter((entry) => !selectedAccount || entry.custodyId === selectedAccount);
+  const transitTotalPaise = inTransit.reduce((sum, entry) => sum + BigInt(entry.amountPaise), 0n);
   async function acknowledge(entry: (typeof entries)[number]) {
     const acknowledgement = window.prompt(`Confirm cash received by ${entry.handedTo ?? "custodian"}:`);
     if (acknowledgement === null) return;
@@ -1179,27 +1239,68 @@ function CustodyPage({ cashRegister = false, userRole, focusLedger }: { cashRegi
       setAcknowledging("");
     }
   }
-  function exportEntries() {
-    const csvCell = (value: string | null) => {
-      let text = value ?? "";
+  async function decideTransit(entry: (typeof inTransit)[number], decision: "acknowledge" | "reject") {
+    const text = window.prompt(
+      decision === "acknowledge" ? "Acknowledgement for cash received:" : "Reason for rejecting this cash transfer:",
+    );
+    if (text === null) return;
+    if (text.trim().length < 2) {
+      setError(decision === "acknowledge" ? "Enter an acknowledgement of at least two characters." : "Enter a rejection reason.");
+      return;
+    }
+    try {
+      setAcknowledging(entry.id);
+      setError("");
+      const distribution = entry.sourceType === "CASH_DISTRIBUTION";
+      const endpoint = distribution
+        ? `/api/distributions/${encodeURIComponent(entry.id)}/${decision}`
+        : `/api/custody/transfers/${encodeURIComponent(entry.id)}/${decision}`;
+      await api(endpoint, {
+        method: "POST",
+        body: JSON.stringify(decision === "acknowledge" ? { acknowledgement: text.trim() } : { reason: text.trim() }),
+      });
+      await loadCustody();
+      setMessage(decision === "acknowledge" ? "Cash receipt acknowledged." : "Cash transfer rejected and returned to the sender.");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : `Unable to ${decision} cash transfer`);
+    } finally {
+      setAcknowledging("");
+    }
+  }
+  async function exportEntries() {
+    const csvCell = (value: unknown) => {
+      let text = value == null ? "" : String(value);
       if (/^[\t\r ]*[=+\-@]/.test(text)) text = `'${text}`;
       return `"${text.replaceAll('"', '""')}"`;
     };
+    let rowsToExport = visibleEntries;
+    if (focusLedger && selectedAccount) {
+      const params = new URLSearchParams({ pageSize: "200" });
+      if (ledgerFrom) params.set("from", ledgerFrom);
+      if (ledgerTo) params.set("to", ledgerTo);
+      const firstPage = await api(`/api/cash-ledger/accounts/${encodeURIComponent(selectedAccount)}/entries?${params}&page=1`);
+      rowsToExport = [...firstPage.items];
+      for (let page = 2; rowsToExport.length < firstPage.total; page += 1) {
+        const nextPage = await api(`/api/cash-ledger/accounts/${encodeURIComponent(selectedAccount)}/entries?${params}&page=${page}`);
+        rowsToExport.push(...nextPage.items);
+      }
+    }
     const rows = [
-      ["Date", "Cash ledger", "Direction", "Amount (INR)", "Balance after (INR)", "Entry type", "Counterparty", "Purpose", "Note", "Reference", "Acknowledgement", "Status"],
-      ...visibleEntries.map((entry) => [
-        new Date(entry.date).toISOString(),
-        entry.custodyName,
+      ["Date", "Cash ledger", "Direction", "Amount (INR)", "Balance after (INR)", "Entry type", "Counterparty", "Source", "UTR", "User", "Purpose", "Note", "Reference", "Status"],
+      ...rowsToExport.map((entry: any) => [
+        String(entry.date).slice(0, 10),
+        entry.custodyName ?? accounts.find((account) => account.id === selectedAccount)?.name ?? "",
         entry.direction === "in" ? "Cash in" : "Cash out",
         (Number(entry.amountPaise) / 100).toFixed(2),
         (Number(entry.runningPaise) / 100).toFixed(2),
-        entry.reason,
+        entry.type ?? entry.reason,
         entry.counterparty,
+        entry.sourceLots?.map((lot: { sourceLabel: string }) => lot.sourceLabel).join("; "),
+        entry.sourceLots?.map((lot: { utr: string }) => lot.utr).join("; "),
+        entry.userName,
         entry.purpose,
         entry.note,
         entry.reference,
-        entry.handedTo,
-        entry.acknowledgement,
         entry.state.replaceAll("_", " "),
       ]),
     ];
@@ -1215,18 +1316,43 @@ function CustodyPage({ cashRegister = false, userRole, focusLedger }: { cashRegi
       <header className="page-heading"><div><p className="eyebrow">Cash control</p><h1>{title}</h1><p>{focusLedger ? `Review this ledger's transactions or move / spend cash directly from ${title}.` : "Choose the ledger holding cash to move it to Home, Office, or another place, or record cash spent."}</p></div><div className="page-actions">{userRole !== "CEO" && <button className="secondary-button" type="button" onClick={() => { setTransferSourceId(focusLedger ? selectedAccount : ""); setTransferOpen(true); }}>Cash Distribution &amp; Transfers</button>}<a className="primary-button" href="#exchange"><Plus size={16} /> New exchange</a></div></header>
       {message && <div className="inline-success" role="status">{message}</div>}
       {cashRegister && <section className="cash-register-summary"><div><span>Cash in custody</span><strong>{rupees(cashTotal.toString())}</strong></div><div><span>Unallocated cash</span><strong>{rupees(summary?.unallocatedPaise ?? "0")}</strong></div><div><span>Physical count</span><strong>Not counted</strong></div><button className="secondary-button"><ClipboardCheck size={16} /> Count and close</button></section>}
+      {focusLedger && <section className="cash-ledger-position panel" aria-label={`${title} balance summary`}>
+        <div><span>Opening before filter</span><strong>{rupees(ledgerOpeningPaise)}</strong></div>
+        <div><span>Closing balance</span><strong>{rupees(ledgerClosingPaise)}</strong></div>
+        <div><span>In transit (not spendable)</span><strong>{rupees(transitTotalPaise.toString())}</strong></div>
+      </section>}
       {!accounts.length ? <section className="panel"><EmptyState title="No custody accounts" detail="Add named custody accounts before distributing receipt cash." /></section> : (
         <div className="custody-card-grid">{displayedAccounts.map((account) => <article className="panel custody-card" key={account.id}><div className="custody-card-header"><span className="kpi-icon blue"><Wallet size={17} /></span></div><p>{account.name}</p><strong>{rupees(account.balancePaise)}</strong><small>Available cash balance</small><div className="custody-card-actions">{userRole !== "CEO" && !/cash pool/i.test(account.name) && <button className="secondary-button" type="button" aria-label={`Move or spend cash from ${account.name}`} onClick={() => { setTransferSourceId(account.id); setTransferOpen(true); }}><ArrowLeftRight size={13} /> Move / spend</button>}<button className="text-button" type="button" onClick={() => { setSelectedAccount(account.id); document.getElementById("custody-ledger-history")?.scrollIntoView({ behavior: "smooth" }); }}>View transactions <ArrowUpRight size={14} /></button></div></article>)}</div>
       )}
-      <section id="custody-ledger-history" className="panel table-panel"><div className="list-toolbar"><PanelTitle eyebrow={focusLedger ? title : "Cash distribution ledger"} title={focusLedger ? `${title} activity` : "Cash activity"} /><div className="panel-actions"><label>Cash ledger<select aria-label="Filter cash ledger by account" value={selectedAccount} disabled={Boolean(focusLedger)} onChange={(event) => setSelectedAccount(event.target.value)}>{!focusLedger && <option value="">All ledgers</option>}{accounts.filter((account) => !focusLedger || account.id === selectedAccount).map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></label><button className="secondary-button" type="button" onClick={exportEntries} disabled={!visibleEntries.length}>Download CSV</button></div></div>
-        {!visibleEntries.length ? <EmptyState title="No cash activity recorded" detail="Acknowledged distributions and other cash ledger movements will appear here." /> : <div className="vendor-table-wrap"><table className="data-table"><thead><tr><th>Date</th><th>Cash ledger</th><th>Movement</th><th>Amount</th><th>Balance after</th><th>Entry / recipient</th><th>Status</th><th /></tr></thead><tbody>{visibleEntries.map((entry) => {
-          const movementLabel = entry.direction === "in" ? "Cash in" : entry.reason === "custody-transfer" ? "Cash transfer" : "Cash out";
+      {focusLedger && inTransit.length > 0 && <section className="panel transit-panel">
+        <PanelTitle eyebrow="Not spendable by receiver" title="Cash in transit" />
+        <div className="transit-list">{inTransit.map((entry) => <article key={entry.movementId}>
+          <div><strong>{rupees(entry.amountPaise)}</strong><span>{entry.fromAccount ? `From ${entry.fromAccount}` : "Incoming cash"}</span></div>
+          <div><strong>{entry.counterpartySnapshot ?? entry.purpose ?? "Cash transfer"}</strong><small>{entry.sourceLots.map((lot) => lot.sourceLabel).filter(Boolean).join(" · ") || "unattributed"}</small></div>
+          <span>{new Date(entry.date).toLocaleDateString("en-IN")}</span>
+          {userRole !== "CEO" ? <div className="transit-actions">
+            <button className="secondary-button" type="button" disabled={acknowledging === entry.id} onClick={() => void decideTransit(entry, "acknowledge")}>Acknowledge</button>
+            <button className="text-button" type="button" disabled={acknowledging === entry.id} onClick={() => void decideTransit(entry, "reject")}>Reject</button>
+          </div> : <span className="status-pill">in transit</span>}
+        </article>)}</div>
+      </section>}
+      <section id="custody-ledger-history" className="panel table-panel"><div className="list-toolbar"><PanelTitle eyebrow={focusLedger ? title : "Cash distribution ledger"} title={focusLedger ? `${title} activity` : "Cash activity"} /><div className="panel-actions">
+        {!focusLedger && <label>Cash ledger<select aria-label="Filter cash ledger by account" value={selectedAccount} onChange={(event) => setSelectedAccount(event.target.value)}><option value="">All ledgers</option>{accounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}</select></label>}
+        {focusLedger && <div className="cash-ledger-date-filter"><label>From<input type="date" aria-label="Cash ledger start date" value={ledgerFrom} onChange={(event) => { setLedgerFrom(event.target.value); setLedgerPage(1); }} /></label><label>To<input type="date" aria-label="Cash ledger end date" value={ledgerTo} onChange={(event) => { setLedgerTo(event.target.value); setLedgerPage(1); }} /></label></div>}
+        <button className="secondary-button" type="button" onClick={() => void exportEntries()} disabled={focusLedger ? !ledgerTotal : !visibleEntries.length}>Download CSV</button>
+        {focusLedger && <button className="secondary-button" type="button" onClick={() => window.print()}>Print</button>}
+      </div></div>
+        {!visibleEntries.length ? <EmptyState title="No cash activity recorded" detail="Receipts, movements and payments will appear here." /> : <div className={`vendor-table-wrap ${focusLedger ? "cash-ledger-table-wrap" : ""}`}><table className={`data-table ${focusLedger ? "cash-ledger-table" : ""}`}><thead><tr><th>Date</th><th>Cash ledger</th><th>Movement</th><th>Amount</th><th>Balance after</th><th>Entry / source trace</th><th>Status</th><th>Action</th></tr></thead><tbody>{visibleEntries.map((entry) => {
+          const movementLabel = entry.reason === "TRANSFER" || entry.reason === "custody-transfer" ? "Cash transfer" : entry.reason === "PAYMENT" ? "Cash payment" : entry.direction === "in" ? "Cash in" : "Cash out";
           const counterparty = entry.counterparty ?? entry.handedTo ?? entry.reason.replaceAll("_", " ");
-          const details = [entry.purpose, entry.note, entry.acknowledgement ?? entry.reference].filter(Boolean).join(" · ");
-          return <tr key={entry.id}><td>{new Date(entry.date).toLocaleDateString("en-IN")}</td><td>{entry.custodyName}</td><td><span className={`entry-type ${entry.direction === "in" ? "receipt" : "transfer"}`}>{movementLabel}</span></td><td className="amount-cell">{rupees(entry.amountPaise)}</td><td className="amount-cell">{rupees(entry.runningPaise)}</td><td><strong>{counterparty}</strong><small>{details || "—"}</small></td><td><span className="status-pill">{entry.state.replaceAll("_", " ").toLowerCase()}</span></td><td>{entry.state === "PENDING_ACKNOWLEDGEMENT" && entry.reason === "distribution" ? <button className="text-button" type="button" disabled={acknowledging === entry.id} onClick={() => void acknowledge(entry)}>{acknowledging === entry.id ? "Saving…" : "Acknowledge"}</button> : "—"}</td></tr>;
+          const sourceTrace = entry.sourceLots?.map((lot) => `${lot.sourceLabel} · ${lot.utr}`).join(" / ");
+          const details = [entry.purpose, entry.note, sourceTrace, entry.userName ? `By ${entry.userName}` : null, entry.acknowledgement ?? entry.reference].filter(Boolean).join(" · ");
+          return <tr key={entry.id}><td data-label="Date">{String(entry.date).slice(0, 10)}</td><td data-label="Cash ledger">{entry.custodyName}</td><td data-label="Movement"><span className={`entry-type ${entry.direction === "in" ? "receipt" : "transfer"}`}>{movementLabel}</span></td><td data-label="Amount" className="amount-cell">{rupees(entry.amountPaise)}</td><td data-label="Balance after" className="amount-cell">{rupees(entry.runningPaise)}</td><td data-label="Entry / source trace"><strong>{counterparty}</strong><small>{details || "—"}</small></td><td data-label="Status"><span className="status-pill">{entry.state.replaceAll("_", " ").toLowerCase()}</span></td><td data-label="Action">{entry.state === "PENDING_ACKNOWLEDGEMENT" && entry.reason === "distribution" ? <button className="text-button" type="button" disabled={acknowledging === entry.id} onClick={() => void acknowledge(entry)}>{acknowledging === entry.id ? "Saving…" : "Acknowledge"}</button> : focusLedger && entry.reason === "PAYMENT" && entry.direction === "out" && userRole !== "CEO" ? <button className="text-button" type="button" onClick={() => setReturnPayment({ id: entry.id, amountPaise: entry.amountPaise })}>Record return</button> : "—"}</td></tr>;
         })}</tbody></table></div>}
+        {focusLedger && ledgerTotal > 50 && <nav className="cash-ledger-pagination" aria-label="Cash ledger pages"><span>Page {ledgerPage} of {Math.ceil(ledgerTotal / 50)} · {ledgerTotal} entries</span><div><button className="secondary-button" type="button" disabled={ledgerPage <= 1} onClick={() => setLedgerPage((page) => page - 1)}>Previous</button><button className="secondary-button" type="button" disabled={ledgerPage >= Math.ceil(ledgerTotal / 50)} onClick={() => setLedgerPage((page) => page + 1)}>Next</button></div></nav>}
       </section>
       {transferOpen && <CashDistributionTransferModal accounts={accounts} initialSourceId={transferSourceId} unallocatedPaise={summary?.unallocatedPaise ?? "0"} userRole={userRole} onClose={() => setTransferOpen(false)} onSaved={async () => { setTransferOpen(false); setMessage("Cash ledger updated."); await loadCustody(); }} />}
+      {returnPayment && <CashReturnModal movementId={returnPayment.id} originalAmountPaise={returnPayment.amountPaise} onClose={() => setReturnPayment(undefined)} onSaved={async () => { setReturnPayment(undefined); setMessage("Cash return recorded against the original payment."); await loadCustody(); }} />}
     </main>
   );
 }
@@ -1383,6 +1509,67 @@ function CashDistributionTransferModal({
   );
 }
 
+function CashReturnModal({
+  movementId,
+  originalAmountPaise,
+  onClose,
+  onSaved,
+}: {
+  movementId: string;
+  originalAmountPaise: string;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const [amount, setAmount] = useState((Number(originalAmountPaise) / 100).toFixed(2));
+  const [date, setDate] = useState(dateInputValue(new Date()));
+  const [note, setNote] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    let amountPaise: number;
+    try {
+      amountPaise = amountToPaise(amount);
+      if (amountPaise <= 0) throw new Error("Enter a return amount greater than zero.");
+      if (BigInt(amountPaise) > BigInt(originalAmountPaise)) throw new Error("Return cannot exceed the original payment amount.");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Enter a valid return amount.");
+      return;
+    }
+    setSaving(true);
+    try {
+      await api(`/api/cash-movements/${encodeURIComponent(movementId)}/returns`, {
+        method: "POST",
+        body: JSON.stringify({ amountPaise, date, note: note || undefined, idempotencyKey: crypto.randomUUID() }),
+      });
+      await onSaved();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to record the cash return.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="presentation">
+      <section className="modal-panel" role="dialog" aria-modal="true" aria-labelledby="cash-return-title">
+        <div className="panel-heading"><h2 id="cash-return-title">Return cash against payment</h2><button className="icon-button" type="button" aria-label="Close" onClick={onClose}><X size={18} /></button></div>
+        <form className="cash-transfer-form" onSubmit={(event) => void submit(event)}>
+          <p className="cash-transfer-intro">The returned amount restores the original source lots in reverse payment order.</p>
+          <aside className="cash-transfer-preview"><p>Original payment</p><strong>{rupees(originalAmountPaise)}</strong></aside>
+          <label>Return amount (₹)<input inputMode="decimal" value={amount} onChange={(event) => setAmount(event.target.value)} required /></label>
+          <label>Date returned<input type="date" max={dateInputValue(new Date())} value={date} onChange={(event) => setDate(event.target.value)} required /></label>
+          <label>Note (optional)<input value={note} onChange={(event) => setNote(event.target.value)} maxLength={500} /></label>
+          {error && <p className="opening-error" role="alert">{error}</p>}
+          <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Record return"}</button></div>
+        </form>
+      </section>
+    </div>
+  );
+}
+
 function ExchangesPage({ dateFilter, onDateFilterChange }: { dateFilter: DateFilter; onDateFilterChange: (value: DateFilter) => void }) {
   const [entries, setEntries] = useState<Summary["recentExchanges"]>([]);
   const [loading, setLoading] = useState(true);
@@ -1488,6 +1675,89 @@ function AuditLogPage() {
 
 function PendingFeaturePage({ title, eyebrow, detail }: { title: string; eyebrow: string; detail: string }) {
   return <main className="workspace-main"><header className="page-heading"><div><p className="eyebrow">{eyebrow}</p><h1>{title}</h1><p>{detail}</p></div></header><section className="panel feature-pending"><span className="feature-pending-icon"><FileClock size={20} /></span><h2>This view is not connected yet</h2><p>No sample or placeholder records are shown. The API endpoint for this view still needs to be implemented.</p><a className="secondary-button" href="#dashboard">Return to dashboard</a></section></main>;
+}
+
+type ReversalApproval = {
+  id: string;
+  entityType: string;
+  entityId: string;
+  reason: string;
+  createdAt: string;
+  requesterName: string;
+  requesterEmail: string;
+};
+
+function ReversalApprovals({ userRole }: { userRole?: UserRole }) {
+  const [items, setItems] = useState<ReversalApproval[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const [actingId, setActingId] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      setLoading(true);
+      setError("");
+      if (userRole === "OWNER") setItems((await api("/api/approvals/reversals")).items);
+      else setItems([]);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to load reversal requests");
+    } finally {
+      setLoading(false);
+    }
+  }, [userRole]);
+
+  useEffect(() => { void load(); }, [load]);
+
+  async function decide(item: ReversalApproval, decision: "approve" | "reject") {
+    const reason = window.prompt(
+      decision === "approve" ? "Optional approval note:" : "Reason for rejecting this request (at least 10 characters):",
+      "",
+    );
+    if (reason === null) return;
+    if (decision === "reject" && reason.trim().length < 10) {
+      setError("Enter a rejection reason of at least 10 characters.");
+      return;
+    }
+    try {
+      setActingId(item.id);
+      setError("");
+      await api(`/api/reversals/${encodeURIComponent(item.id)}/${decision}`, {
+        method: "POST",
+        body: JSON.stringify(decision === "approve" ? { reason: reason.trim() || undefined } : { reason: reason.trim() }),
+      });
+      setMessage(decision === "approve" ? "Reversal approved and posted." : "Reversal request rejected; balances were not changed.");
+      await load();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : `Unable to ${decision} reversal`);
+    } finally {
+      setActingId("");
+    }
+  }
+
+  return (
+    <main className="workspace-main">
+      <header className="page-heading"><div><p className="eyebrow">Control</p><h1>Approvals</h1><p>Owner review of requested money reversals.</p></div></header>
+      {message && <div className="inline-success" role="status">{message}</div>}
+      {error && <div className="inline-error" role="alert">{error}</div>}
+      {userRole !== "OWNER" ? <section className="panel feature-pending"><span className="feature-pending-icon"><ShieldCheck size={20} /></span><h2>Owner-only approval queue</h2><p>Reversal approval does not change balances until an Owner approves the request.</p></section> : (
+        <section className="panel table-panel reversal-approval-panel">
+          <div className="list-toolbar"><PanelTitle eyebrow="Money controls" title="Pending reversals" /><button className="secondary-button" type="button" onClick={() => void load()} disabled={loading}>Refresh</button></div>
+          {loading ? <div className="list-skeleton"><div /><div /><div /></div> : !items.length ? <EmptyState title="No reversal requests" detail="New requests appear here for Owner approval." /> : (
+            <div className="reversal-approval-list">{items.map((item) => <article key={item.id}>
+              <div><span className="status-pill">requested</span><strong>{item.entityType}</strong><small>{item.entityId}</small></div>
+              <div><strong>{item.reason}</strong><small>Requested by {item.requesterName} · {item.requesterEmail} · {new Date(item.createdAt).toLocaleString("en-IN")}</small></div>
+              <div className="reversal-approval-actions">
+                <button className="primary-button" type="button" disabled={actingId === item.id} onClick={() => void decide(item, "approve")}>{actingId === item.id ? "Saving…" : "Approve reversal"}</button>
+                <button className="secondary-button" type="button" disabled={actingId === item.id} onClick={() => void decide(item, "reject")}>Reject</button>
+              </div>
+            </article>)}</div>
+          )}
+          <p className="approval-note">Requests do not change balances. Approval posts a linked reversal; rejection leaves the original entry and balances unchanged.</p>
+        </section>
+      )}
+    </main>
+  );
 }
 
 function UserManagement({ currentUserId }: { currentUserId: string }) {
@@ -1815,7 +2085,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   else if (route === "custody") content = <CustodyPage userRole={user?.role} />;
   else if (route === "cash") content = <CustodyPage cashRegister userRole={user?.role} />;
   else if (route === "exchanges") content = <ExchangesPage dateFilter={dateFilter} onDateFilterChange={setDateFilter} />;
-  else if (route === "approvals") content = <PendingFeaturePage title="Approvals" eyebrow="Control" detail="Review adjustment, reversal and cash-count requests." />;
+  else if (route === "approvals") content = <ReversalApprovals userRole={user?.role} />;
   else if (route === "day-close") content = <PendingFeaturePage title="Day close" eyebrow="Control" detail="Reconcile physical cash counts and close the day." />;
   else if (route === "reports") content = <PendingFeaturePage title="Reports" eyebrow="Control" detail="Generate vendor statements and reconciliation reports." />;
   else if (route === "audit") content = <AuditLogPage />;

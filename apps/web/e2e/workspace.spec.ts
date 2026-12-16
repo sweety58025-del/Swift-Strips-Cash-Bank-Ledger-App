@@ -520,18 +520,24 @@ test("opens mobile navigation as a drawer and closes after page selection", asyn
 });
 
 test("opens focused Home and Office cash ledgers from navigation with working actions", async ({ page }) => {
-  await page.route("**/api/custody", (route) => route.fulfill({
+  await page.route("**/api/cash-ledger/accounts", (route) => route.fulfill({
     status: 200,
     contentType: "application/json",
     body: JSON.stringify({ items: [
-      { id: "home-ledger", name: "Home Custody", balancePaise: "400000" },
-      { id: "office-ledger", name: "Office Cash Box", balancePaise: "250000" },
+      { id: "home-ledger", ledgerId: "cash-home", name: "Home Custody", balancePaise: "400000", active: true },
+      { id: "office-ledger", ledgerId: "cash-office", name: "Office Cash Box", balancePaise: "250000", active: true },
     ] }),
   }));
-  await page.route("**/api/custody/entries", (route) => route.fulfill({
+  await page.route("**/api/cash-ledger/accounts/*/entries**", (route) => route.fulfill({
     status: 200,
     contentType: "application/json",
-    body: JSON.stringify({ items: [] }),
+    body: JSON.stringify({
+      items: [],
+      inTransit: [],
+      openingBalancePaise: "0",
+      closingBalancePaise: "0",
+      total: 0,
+    }),
   }));
   await page.goto("/#dashboard");
 
@@ -552,6 +558,136 @@ test("opens focused Home and Office cash ledgers from navigation with working ac
   await page.getByRole("button", { name: "Move or spend cash from Office Cash Box" }).click();
   const officeDialog = page.getByRole("dialog", { name: "Cash Distribution & Transfers" });
   await expect(officeDialog.getByLabel("Cash paid from")).toHaveValue("office-ledger");
+});
+
+test("shows Home source trace and records a partial cash return", async ({ page }) => {
+  let submittedReturn: Record<string, unknown> | undefined;
+  await page.route("**/api/cash-ledger/accounts", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [
+      { id: "home-ledger", ledgerId: "cash-home", name: "Home Custody", balancePaise: "100000", active: true },
+      { id: "office-ledger", ledgerId: "cash-office", name: "Office Cash Box", balancePaise: "0", active: true },
+    ] }),
+  }));
+  await page.route("**/api/cash-ledger/accounts/*/entries**", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({
+      items: [{
+        id: "cash-payment-1",
+        date: "2026-12-10",
+        type: "PAYMENT",
+        direction: "out",
+        amountPaise: "50000",
+        runningPaise: "50000",
+        purpose: "Site supplies",
+        counterparty: "Site supplier",
+        state: "ACKNOWLEDGED",
+        sourceLots: [
+          { sourceLabel: "Alpro cash receipt", utr: "UTR-EXCHANGE-1234" },
+          { sourceLabel: "unattributed", utr: "UTR not linked" },
+        ],
+      }],
+      inTransit: [],
+      openingBalancePaise: "100000",
+      closingBalancePaise: "100000",
+      total: 1,
+    }),
+  }));
+  await page.route("**/api/cash-movements/cash-payment-1/returns", async (route) => {
+    submittedReturn = route.request().postDataJSON();
+    await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ id: "cash-return-1" }) });
+  });
+  await page.goto("/#custody/home");
+
+  await expect(page.getByText("Alpro cash receipt · UTR-EXCHANGE-1234")).toBeVisible();
+  await expect(page.getByText("unattributed · UTR not linked")).toBeVisible();
+  await page.getByRole("button", { name: "Record return" }).click();
+  const dialog = page.getByRole("dialog", { name: "Return cash against payment" });
+  await dialog.getByLabel("Return amount (₹)").fill("200");
+  await dialog.getByRole("button", { name: "Record return" }).click();
+
+  await expect.poll(() => submittedReturn?.amountPaise).toBe(20000);
+  expect(submittedReturn?.idempotencyKey).toEqual(expect.any(String));
+});
+
+test("allows an Owner to approve and reject reversal requests on screen", async ({ page }) => {
+  const pending = [
+    { id: "reversal-approve", entityType: "CustodyEntry", entityId: "cash-entry-1", reason: "Wrong account", createdAt: "2026-12-10T09:00:00.000Z", requesterName: "Accounts", requesterEmail: "accounts@example.test" },
+    { id: "reversal-reject", entityType: "VendorLedgerEntry", entityId: "vendor-entry-2", reason: "Needs supporting evidence", createdAt: "2026-12-10T10:00:00.000Z", requesterName: "Accounts", requesterEmail: "accounts@example.test" },
+  ];
+  const decisions: Array<{ path: string; body: Record<string, unknown> }> = [];
+  await page.route("**/api/approvals/reversals", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: pending }),
+  }));
+  await page.route("**/api/reversals/**", async (route) => {
+    decisions.push({ path: new URL(route.request().url()).pathname, body: route.request().postDataJSON() });
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ state: "APPROVED" }) });
+  });
+  await page.addInitScript(() => { window.prompt = () => "Owner reviewed the reversal"; });
+  await page.goto("/#approvals");
+
+  await expect(page.getByRole("heading", { name: "Pending reversals" })).toBeVisible();
+  await page.locator(".reversal-approval-list article").filter({ hasText: "cash-entry-1" })
+    .getByRole("button", { name: "Approve reversal" }).click();
+  await expect(page.getByRole("status")).toHaveText("Reversal approved and posted.");
+  await page.locator(".reversal-approval-list article").filter({ hasText: "vendor-entry-2" })
+    .getByRole("button", { name: "Reject" }).click();
+  await expect(page.getByRole("status")).toHaveText("Reversal request rejected; balances were not changed.");
+  expect(decisions).toEqual([
+    { path: "/api/reversals/reversal-approve/approve", body: { reason: "Owner reviewed the reversal" } },
+    { path: "/api/reversals/reversal-reject/reject", body: { reason: "Owner reviewed the reversal" } },
+  ]);
+});
+
+test("lets Home acknowledge or reject in-transit cash", async ({ page }) => {
+  const transitDecisions: string[] = [];
+  await page.route("**/api/cash-ledger/accounts", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [
+      { id: "home-ledger", ledgerId: "cash-home", name: "Home Custody", balancePaise: "0", active: true },
+      { id: "office-ledger", ledgerId: "cash-office", name: "Office Cash Box", balancePaise: "0", active: true },
+    ] }),
+  }));
+  await page.route("**/api/cash-ledger/accounts/*/entries**", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({
+      items: [],
+      inTransit: [
+        { id: "transfer-1", movementId: "movement-1", sourceType: "CUSTODY_MOVEMENT", date: "2026-12-10", amountPaise: "5000", purpose: "Home cash", counterpartySnapshot: "Home custodian", fromAccount: "Office Cash Box", sourceLots: [{ sourceLabel: "Alpro cash receipt" }] },
+        { id: "distribution-1", movementId: "movement-2", sourceType: "CASH_DISTRIBUTION", date: "2026-12-10", amountPaise: "3000", purpose: "Cash pool allocation", counterpartySnapshot: "Accounts", fromAccount: "Cash Pool", sourceLots: [{ sourceLabel: "unattributed" }] },
+      ],
+      openingBalancePaise: "0",
+      closingBalancePaise: "0",
+      total: 0,
+    }),
+  }));
+  await page.route("**/api/custody/transfers/*/acknowledge", async (route) => {
+    transitDecisions.push(new URL(route.request().url()).pathname);
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ acknowledged: true }) });
+  });
+  await page.route("**/api/distributions/*/reject", async (route) => {
+    transitDecisions.push(new URL(route.request().url()).pathname);
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ rejected: true }) });
+  });
+  await page.addInitScript(() => { window.prompt = () => "Received in good order"; });
+  await page.goto("/#custody/home");
+
+  const transit = page.locator(".transit-panel");
+  await expect(page.getByText("In transit (not spendable)")).toBeVisible();
+  await expect(page.getByText("Alpro cash receipt")).toBeVisible();
+  const transitCards = transit.locator(".transit-list article");
+  await transitCards.nth(0).getByRole("button", { name: "Acknowledge" }).click();
+  await transitCards.nth(1).getByRole("button", { name: "Reject" }).click();
+  expect(transitDecisions).toEqual([
+    "/api/custody/transfers/transfer-1/acknowledge",
+    "/api/distributions/distribution-1/reject",
+  ]);
 });
 
 test("records a vendor opening balance from the Vendors transaction dialog", async ({ page }) => {
