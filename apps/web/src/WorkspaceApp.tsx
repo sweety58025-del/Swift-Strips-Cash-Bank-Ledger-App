@@ -97,9 +97,19 @@ async function api(path: string, options?: RequestInit) {
   const response = await fetch(path, { ...options, cache: "no-store", headers: { "Content-Type": "application/json", ...options?.headers }, credentials: "include" });
   if (!response.ok) {
     let message = "Request failed";
-    try { message = (await response.json()).error ?? message; } catch { message = await response.text(); }
-    const error = new Error(message) as Error & { status: number };
+    let details: string[] | undefined;
+    try {
+      const body = await response.json();
+      message = body.error ?? message;
+      if (Array.isArray(body.dependents) && body.dependents.length) {
+        const dependentIds = body.dependents.map(String);
+        details = dependentIds;
+        message = `${message}. Blocking entries: ${dependentIds.join(", ")}`;
+      }
+    } catch { message = await response.text(); }
+    const error = new Error(message) as Error & { status: number; details?: string[] };
     error.status = response.status;
+    error.details = details;
     throw error;
   }
   return response.json();
@@ -839,6 +849,26 @@ function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
     netPaise: ledger.runningPaise,
     statusText: ledger.vendor.statusText,
   };
+  async function requestReversal(line: any) {
+    if (!window.confirm("Requesting a reversal does not change balances. An Owner or CEO must approve it. Continue?")) return;
+    const reason = window.prompt("Reason for requesting this reversal (at least 20 characters):", "");
+    if (reason === null) return;
+    if (reason.trim().length < 20) {
+      setError("Enter a reversal reason of at least 20 characters.");
+      return;
+    }
+    const entity = line.type === "TRANSFER" ? "BankTransfer"
+      : line.type === "RECEIPT" ? "CashReceipt" : "VendorLedgerEntry";
+    try {
+      await api(`/api/entries/${encodeURIComponent(line.id)}/reverse`, {
+        method: "POST",
+        body: JSON.stringify({ entity, reason: reason.trim(), idempotencyKey: crypto.randomUUID() }),
+      });
+      setRefresh((value) => value + 1);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to request reversal");
+    }
+  }
   return (
     <main className="workspace-main vendor-detail-page">
       <header className="page-heading"><div><p className="eyebrow"><a href="#vendors">Vendors</a> / Ledger</p><h1>{ledger.vendor.name}</h1><p>{ledger.vendor.phone ?? "Contact not provided"} · {ledger.vendor.bankName ?? "Bank details not provided"}</p></div><div className="page-actions">{userRole !== "CEO" && <><button className="secondary-button" type="button" onClick={() => setRecordDialog("payment")}><ArrowUpRight size={15} /> Record payment</button><button className="secondary-button" type="button" onClick={() => setRecordDialog("cash")}><ArrowDownLeft size={15} /> Record cash</button></>}<a className="primary-button" href="#exchange"><Plus size={16} /> New exchange</a></div></header>
@@ -866,7 +896,9 @@ function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
               const isCredit = isReversal ? baseDebit : baseCredit;
               const label = isOpening ? "Opening balance b/f" : line.type === "TRANSFER" ? line.utr || "Bank transfer" : line.type === "RECEIPT" ? line.receivedBy || "Cash received" : line.reference || (isCashPayment ? "Cash paid to vendor" : "Vendor bill");
               const entryType = isOpening ? "Opening" : isReversal ? "Reversal" : isTransfer ? "Transfer" : isCashPayment ? "Cash payment" : line.type === "VENDOR_BILL" ? "Vendor bill" : "Receipt";
-              return <div className={`vendor-ledger-row ${isReversal ? "reversed-row" : ""}`} key={line.id}><div><strong>{label}</strong><small>{new Date(line.date).toLocaleDateString("en-IN")} {line.note && `· ${line.note}`} {line.reversesId && `· reverses ${line.reversesId}`}</small></div><span className={`entry-type ${isDebit ? "transfer" : "receipt"}`}>{entryType}</span><strong>{isDebit ? rupees(line.amountPaise) : "—"}</strong><strong>{isCredit ? rupees(line.amountPaise) : "—"}</strong><strong>{describeRunning(line.runningPaise)}</strong></div>;
+              const canRequestReversal = userRole !== "CEO" && !isReversal && !isOpening;
+              const reversalState = line.reversalState?.toLowerCase() ?? "not requested";
+              return <div className={`vendor-ledger-row ${isReversal ? "reversed-row" : ""}`} key={line.id}><div><strong>{label}</strong><small>{new Date(line.date).toLocaleDateString("en-IN")} {line.note && `· ${line.note}`} {line.reversesId && `· reverses ${line.reversesId}`} · reversal {reversalState}{canRequestReversal && !["requested", "approved"].includes(reversalState) && <> · <button className="text-button" type="button" onClick={() => void requestReversal(line)}>Request reversal</button></>}</small></div><span className={`entry-type ${isDebit ? "transfer" : "receipt"}`}>{entryType}</span><strong>{isDebit ? rupees(line.amountPaise) : "—"}</strong><strong>{isCredit ? rupees(line.amountPaise) : "—"}</strong><strong>{describeRunning(line.runningPaise)}</strong></div>;
             })}</div>}
           </section>
         </div>
@@ -1698,7 +1730,7 @@ function ReversalApprovals({ userRole }: { userRole?: UserRole }) {
     try {
       setLoading(true);
       setError("");
-      if (userRole === "OWNER") setItems((await api("/api/approvals/reversals")).items);
+      if (userRole === "OWNER" || userRole === "CEO") setItems((await api("/api/approvals/reversals")).items);
       else setItems([]);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Unable to load reversal requests");
@@ -1740,7 +1772,7 @@ function ReversalApprovals({ userRole }: { userRole?: UserRole }) {
       <header className="page-heading"><div><p className="eyebrow">Control</p><h1>Approvals</h1><p>Owner review of requested money reversals.</p></div></header>
       {message && <div className="inline-success" role="status">{message}</div>}
       {error && <div className="inline-error" role="alert">{error}</div>}
-      {userRole !== "OWNER" ? <section className="panel feature-pending"><span className="feature-pending-icon"><ShieldCheck size={20} /></span><h2>Owner-only approval queue</h2><p>Reversal approval does not change balances until an Owner approves the request.</p></section> : (
+      {userRole !== "OWNER" && userRole !== "CEO" ? <section className="panel feature-pending"><span className="feature-pending-icon"><ShieldCheck size={20} /></span><h2>Owner or CEO approval queue</h2><p>Reversal approval does not change balances until an Owner or CEO approves the request.</p></section> : (
         <section className="panel table-panel reversal-approval-panel">
           <div className="list-toolbar"><PanelTitle eyebrow="Money controls" title="Pending reversals" /><button className="secondary-button" type="button" onClick={() => void load()} disabled={loading}>Refresh</button></div>
           {loading ? <div className="list-skeleton"><div /><div /><div /></div> : !items.length ? <EmptyState title="No reversal requests" detail="New requests appear here for Owner approval." /> : (

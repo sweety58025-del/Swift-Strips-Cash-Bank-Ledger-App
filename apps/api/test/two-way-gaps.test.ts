@@ -324,6 +324,41 @@ describe("two-way ledger gap reproductions", () => {
     expect(response.status).toBe(200);
   });
 
+  it("allows CEO to view the reversal approval queue", async () => {
+    const response = await request(app).get("/approvals/reversals").set("x-test-role", "CEO");
+    expect(response.status).toBe(200);
+  });
+
+  it("rejects reuse of a reversal idempotency key with different content", async () => {
+    mockClient(async (sql) => {
+      if (sql.includes('FROM "Reversal" WHERE "idempotencyKey"')) {
+        return {
+          rows: [{
+            id: "reversal-existing",
+            state: "REQUESTED",
+            entityType: "BankTransfer",
+            entityId: "transfer-existing",
+            reason: "Original reversal reason is long enough",
+          }],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+
+    const response = await request(app)
+      .post("/entries/transfer-other/reverse")
+      .set("x-test-role", "ACCOUNTS")
+      .send({
+        entity: "BankTransfer",
+        reason: "A different reversal reason that is long enough",
+        idempotencyKey: "00000000-0000-4000-8000-000000000121",
+      });
+
+    expect(response.status).toBe(409);
+    expect(clientQuery.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(false);
+  });
+
   it.each([
     ["VendorLedgerEntry", { id: "entry-1", isReversal: false, state: "POSTED" }],
     ["CustodyMovement", {

@@ -165,7 +165,7 @@ derived (`OPEN`, `PARTIAL`, `MATCHED`, `DISPUTED`) from active matches.
 
 Extend `Reversal` with idempotency, decision actor/timestamps, and rejection
 reason. It identifies a typed immutable source event. `REQUESTED` and `REJECTED`
-requests do not write balance rows. Owner approval validates dependants and
+requests do not write balance rows. Owner or CEO approval validates dependants and
 creates append-only counter-entries linked to the source; the original is
 unchanged. A reversal with live dependants is blocked with the dependent IDs.
 Phase 3 adds a database-enforced single live request/approval per source and
@@ -219,8 +219,9 @@ difference, and `MATCHED`/`BLOCKED`/`MISMATCH` status per mapped account.
 
 Money writes require authentication, role checks, idempotency, a single
 transactional service, a closed-day check, appropriate row/advisory locks, and
-an audit event. Accounts may record money and request reversals; Owner approves
-or rejects reversals and close adjustments; CEO can read/export only.
+an audit event. Accounts may record money and request reversals; Owner or CEO
+approves or rejects reversals and close adjustments; CEO remains read/export-only
+for ordinary money entry.
 
 First-release routes (phase 5/6):
 
@@ -233,7 +234,7 @@ First-release routes (phase 5/6):
   `/distributions/:id/acknowledge|reject` receive or return in-transit cash;
   rejection restores the original lots.
 - `GET /approvals/reversals` and `POST /reversals/:id/approve|reject` provide
-  the Owner's on-screen reversal decision queue. A request alone changes no
+  the Owner/CEO on-screen reversal decision queue. A request alone changes no
   balance.
 
 The following target routes remain deferred:

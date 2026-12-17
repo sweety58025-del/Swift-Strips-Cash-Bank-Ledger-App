@@ -1708,9 +1708,40 @@ app.get("/vendors/:id/ledger", requireRole("OWNER", "CEO", "ACCOUNTS"), async (r
     WHERE v."id"=$1
   `, [req.params.id])).rows[0];
   if (!vendor) return res.status(404).json({ error: "Vendor not found" });
-  const transfers = await pool.query(`SELECT "id","date","amountPaise","utr","purpose","state","isReversal","reversesId","createdAt" FROM "BankTransfer" WHERE "vendorId"=$1 ORDER BY "date","createdAt"`, [req.params.id]);
-  const receipts = await pool.query(`SELECT "id","date","amountPaise","receivedBy","purpose","state","isReversal","reversesId","createdAt" FROM "CashReceipt" WHERE "vendorId"=$1 ORDER BY "date","createdAt"`, [req.params.id]);
-  const manualEntries = await pool.query(`SELECT "id","date","amountPaise","kind","state","isReversal","reference","note","reversesId","createdAt" FROM "VendorLedgerEntry" WHERE "vendorId"=$1 ORDER BY "date","createdAt"`, [req.params.id]);
+  const transfers = await pool.query(`
+    SELECT entry."id",entry."date",entry."amountPaise",entry."utr",entry."purpose",entry."state",
+      entry."isReversal",entry."reversesId",entry."createdAt",reversal."state" AS "reversalState"
+    FROM "BankTransfer" entry
+    LEFT JOIN LATERAL (
+      SELECT "state" FROM "Reversal"
+      WHERE "entityType"='BankTransfer' AND "entityId"=entry."id"
+      ORDER BY "createdAt" DESC,"id" DESC LIMIT 1
+    ) reversal ON true
+    WHERE entry."vendorId"=$1 ORDER BY entry."date",entry."createdAt"
+  `, [req.params.id]);
+  const receipts = await pool.query(`
+    SELECT entry."id",entry."date",entry."amountPaise",entry."receivedBy",entry."purpose",entry."state",
+      entry."isReversal",entry."reversesId",entry."createdAt",reversal."state" AS "reversalState"
+    FROM "CashReceipt" entry
+    LEFT JOIN LATERAL (
+      SELECT "state" FROM "Reversal"
+      WHERE "entityType"='CashReceipt' AND "entityId"=entry."id"
+      ORDER BY "createdAt" DESC,"id" DESC LIMIT 1
+    ) reversal ON true
+    WHERE entry."vendorId"=$1 ORDER BY entry."date",entry."createdAt"
+  `, [req.params.id]);
+  const manualEntries = await pool.query(`
+    SELECT entry."id",entry."date",entry."amountPaise",entry."kind",entry."state",
+      entry."isReversal",entry."reference",entry."note",entry."reversesId",entry."createdAt",
+      reversal."state" AS "reversalState"
+    FROM "VendorLedgerEntry" entry
+    LEFT JOIN LATERAL (
+      SELECT "state" FROM "Reversal"
+      WHERE "entityType"='VendorLedgerEntry' AND "entityId"=entry."id"
+      ORDER BY "createdAt" DESC,"id" DESC LIMIT 1
+    ) reversal ON true
+    WHERE entry."vendorId"=$1 ORDER BY entry."date",entry."createdAt"
+  `, [req.params.id]);
   const lines = [
     ...transfers.rows.map((row: any) => ({ ...row, amountPaise: BigInt(row.amountPaise).toString(), type: "TRANSFER" })),
     ...receipts.rows.map((row: any) => ({ ...row, amountPaise: BigInt(row.amountPaise).toString(), type: "RECEIPT" })),
@@ -2784,13 +2815,18 @@ app.post("/entries/:id/reverse", requireRole("OWNER", "ACCOUNTS"), async (req, r
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`idempotency:Reversal:${parsed.data.idempotencyKey}`]);
     const previous = await client.query(
-      `SELECT "id","state" FROM "Reversal" WHERE "idempotencyKey"=$1`,
+      `SELECT "id","state","entityType","entityId","reason" FROM "Reversal" WHERE "idempotencyKey"=$1`,
       [parsed.data.idempotencyKey],
     );
     if (previous.rowCount) {
+      const existing = previous.rows[0];
+      if (existing.entityType !== parsed.data.entity || existing.entityId !== entityId || existing.reason !== parsed.data.reason) {
+        throw new MoneyConflictError("Idempotency key was already used for a different reversal request");
+      }
       await client.query("COMMIT");
-      return res.status(202).json({ id: previous.rows[0].id, state: previous.rows[0].state, replayed: true });
+      return res.status(202).json({ id: existing.id, state: existing.state, replayed: true });
     }
     const priorDecision = await client.query(`
       SELECT "id","state" FROM "Reversal"
@@ -2839,7 +2875,7 @@ app.post("/entries/:id/reverse", requireRole("OWNER", "ACCOUNTS"), async (req, r
   }
 });
 
-app.get("/approvals/reversals", requireRole("OWNER"), async (_req, res) => {
+app.get("/approvals/reversals", requireRole("OWNER", "CEO"), async (_req, res) => {
   const result = await pool.query(`
     SELECT r."id",r."entityType",r."entityId",r."reason",r."createdAt",
       u."name" AS "requesterName",u."email" AS "requesterEmail"
@@ -2851,7 +2887,7 @@ app.get("/approvals/reversals", requireRole("OWNER"), async (_req, res) => {
   res.json({ items: result.rows });
 });
 
-app.post("/reversals/:id/reject", requireRole("OWNER"), async (req, res) => {
+app.post("/reversals/:id/reject", requireRole("OWNER", "CEO"), async (req, res) => {
   const parsed = z.object({ reason: z.string().trim().min(10).max(500) }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const reversalId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
@@ -2882,7 +2918,7 @@ app.post("/reversals/:id/reject", requireRole("OWNER"), async (req, res) => {
   }
 });
 
-app.post("/reversals/:id/approve", requireRole("OWNER"), async (req, res) => {
+app.post("/reversals/:id/approve", requireRole("OWNER", "CEO"), async (req, res) => {
   const parsed = z.object({ reason: z.string().trim().max(500).optional() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const reversalId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
