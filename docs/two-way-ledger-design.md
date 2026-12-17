@@ -266,16 +266,20 @@ First-release screens:
 - Day Close: record the consolidated physical cash count and difference;
   Owner approval locks the selected date without silently adjusting cash.
 
-Deferred screens:
+Delivered screens:
+
+- Vendor, company bank, and party/expense ledgers; vendor statement and
+  pending-reconciliation exports in CSV and Excel.
+- Vendor proof upload and viewing through role-checked routes; proof files are
+  private, size/type checked, and stored outside the database.
+- Read-only Settings summary showing only currently enforced rules.
+
+Still-deferred screens:
 
 - Record Money: event type, source/destination, date, purpose, proof, balance
   before/after, chosen lots, and in-transit state.
-- Cash Pool, Home, Office, and each custodian: dated statement, source lots,
-  transfer, payment, return, and acknowledgement.
-- Vendor, company bank, party/expense, and consolidated ledgers with opening
-  balances, running totals, filters, CSV/Excel export, print, and mobile layouts.
+- Cash Pool and each custodian: complete dated statement and source-lot views.
 - Trace timeline from UTR/receipt through every lot movement to use/return.
-- Company bank, party/expense and report views remain unimplemented.
 
 The existing design system and both themes remain. New pages are not implemented
 as placeholders after their phase is approved.
@@ -283,8 +287,8 @@ as placeholders after their phase is approved.
 ### Deferred gap assignments
 
 - **Phase 7 — Reconciliation and Evidence:** G12 consolidated day-close count,
-  difference, Owner approval and date lock are implemented. G13 proof
-  attachment and viewing remain deferred.
+  difference, Owner approval and date lock, and G13 proof attachment and
+  access-controlled viewing are implemented.
 - G2 partial/many-to-many vendor bank/cash matching and pending-age reporting
   are implemented through explicit `BankEntry` and `ExchangeMatch` records.
   Incoming bank entries can be posted and matched to cash payments; outgoing
@@ -300,7 +304,7 @@ as placeholders after their phase is approved.
 - G1 source-lot movement, G2 matching, G5 payment-linked partial returns, and
   G12 day close are implemented. G3 company-bank accounts and statements, and
   G4 party directories and linked cash-spend statements, are implemented.
-  G13 proof attachment and viewing remain deferred.
+  G13 proof attachment and viewing are implemented with append-only metadata.
 
 ## 5. Existing `TO_PAY` cash openings
 
@@ -389,6 +393,27 @@ restore test.
 Keep the vendor encryption key and hash salt unchanged throughout backup,
 restore, migration, and deployment.
 
+### Proof file storage and backup
+
+Proof metadata and SHA-256 digests are stored in the `ProofAttachment` table;
+the original files are stored outside the database in the private directory
+configured by `PROOF_STORAGE_DIR`. The local default is `apps/api/private-proofs`.
+Docker Compose mounts its named `proof_data` volume at `/app/private-proofs`.
+The API serves files only through authenticated routes; the directory is never
+mounted as public static content. Uploads accept PDF, PNG, and JPEG files up to
+10 MiB, verify the file signature as well as the declared MIME type, and use
+generated storage keys rather than user-provided filenames.
+
+Back up the proof directory/volume and PostgreSQL database as a coordinated
+pair, then verify both are readable before considering the backup valid. For
+Docker Compose, a volume archive can be produced with
+`docker compose exec -T api tar -C /app -czf - private-proofs > proof-files.tar.gz`;
+back up the database separately with `pg_dump` at the same maintenance point.
+Restore both from the same backup point. Production or other hosted deployments
+must mount durable private storage at `PROOF_STORAGE_DIR` and include it in
+their normal encrypted, off-host backup and restore checks; container-local
+storage is not a backup.
+
 ## 7. Phase boundaries and verification
 
 - Phase 1 audit: confirmed API and UI gaps G1–G14; the failing gap tests live in
@@ -400,8 +425,7 @@ restore, migration, and deployment.
 - Phase 4: lot schema/backfill; legacy remains the general balance source.
 - Phase 5/6 first release: Home and Office dual writes, source-lot statements,
   returns, in-transit decisions, and Owner reversal decisions. G1 and G5 are
-  tested. G2, G3, G4, and G12 are implemented. G13 remains an expected failure
-  until proof attachment and access-controlled viewing are delivered.
+  tested. G2, G3, G4, G12, and G13 are implemented.
 - Later work: remaining API/screens and full ledger cutover; then a restored
   production-copy rehearsal and staging trial. Neither is authorized here.
 

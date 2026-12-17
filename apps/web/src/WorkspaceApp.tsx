@@ -1972,10 +1972,6 @@ function AuditLogPage() {
   );
 }
 
-function PendingFeaturePage({ title, eyebrow, detail }: { title: string; eyebrow: string; detail: string }) {
-  return <main className="workspace-main"><header className="page-heading"><div><p className="eyebrow">{eyebrow}</p><h1>{title}</h1><p>{detail}</p></div></header><section className="panel feature-pending"><span className="feature-pending-icon"><FileClock size={20} /></span><h2>This view is not connected yet</h2><p>No sample or placeholder records are shown. The API endpoint for this view still needs to be implemented.</p><a className="secondary-button" href="#dashboard">Return to dashboard</a></section></main>;
-}
-
 function ReportsPage() {
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [vendorId, setVendorId] = useState("");
@@ -2030,6 +2026,27 @@ type DayCloseSummary = {
   inTransitPaise: string;
   reason: string | null;
 };
+
+function EnforcedRulesSettingsPage() {
+  const rules = [
+    { title: "Integer paise", detail: "Money is stored in integer paise. Transaction APIs validate integer amounts and enforce their positive or non-negative bounds." },
+    { title: "Idempotent money writes", detail: "Money transaction requests require UUID idempotency keys; database uniqueness and transaction locks prevent duplicate posting on retries." },
+    { title: "Role-gated actions", detail: "Owner and Accounts can record money. CEO is read-only for regular money entry. Reversals require Owner or CEO approval; only Owner approves a day close." },
+    { title: "Duplicate bank references", detail: "Bank UTR values are normalized for case and whitespace and rejected when already used." },
+    { title: "Approved-day lock", detail: "An Owner-approved day close locks that business date against money writes and matches." },
+    { title: "Match safeguards", detail: "A match must use the same vendor and a direction-compatible bank/cash pair; database checks prevent matching beyond either entry's remaining amount." },
+    { title: "Reversal control", detail: "Posted-entry reversal requests require a reason of at least 20 characters. Requesting does not change balances; an Owner or CEO must approve it." },
+    { title: "Proof files", detail: "Uploads are limited to one PDF, PNG, or JPEG file per request, capped at 10 MiB, and checked against the file signature. Proof metadata is append-only." },
+    { title: "Sign-in protection", detail: "Five failed sign-in attempts lock the account/IP attempt key for 15 minutes." },
+  ];
+  return <main className="workspace-main">
+    <header className="page-heading"><div><p className="eyebrow">Admin · Settings</p><h1>Enforced rules</h1><p>These are the rules the API and database currently enforce. This screen does not expose unimplemented or advisory settings.</p></div></header>
+    <section className="panel enforced-rules-panel">
+      <div className="enforced-rules-heading"><ShieldCheck size={18} /><div><strong>Read-only policy summary</strong><small>Changing a rule requires a reviewed API/database change.</small></div></div>
+      <div className="enforced-rules-list">{rules.map((rule) => <article key={rule.title}><span><ShieldCheck size={15} /></span><div><h2>{rule.title}</h2><p>{rule.detail}</p></div></article>)}</div>
+    </section>
+  </main>;
+}
 
 function DayClosePage({ userRole }: { userRole?: UserRole }) {
   const [date, setDate] = useState(indiaDateInputValue(new Date()));
@@ -2766,7 +2783,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   else if (route === "reports") content = <ReportsPage />;
   else if (route === "audit") content = <AuditLogPage />;
   else if (route === "users") content = <UserManagement currentUserId={user?.id ?? ""} />;
-  else if (route === "settings") content = <PendingFeaturePage title="Settings" eyebrow="Admin" detail="Configure ledger rules, alerts and thresholds." />;
+  else if (route === "settings") content = <EnforcedRulesSettingsPage />;
   else content = <Dashboard dateFilter={dateFilter} onDateFilterChange={setDateFilter} />;
 
   return (
