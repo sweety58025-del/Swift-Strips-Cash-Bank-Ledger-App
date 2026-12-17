@@ -146,6 +146,10 @@ those same lots; it does not erase the transfer or choose replacement lots.
 Use one table for both bank directions. An outgoing `BankTransfer` is migrated
 to an `OUT` entry; incoming bank money is `IN`. A bank account with no opening
 balance is labelled **recorded transactions**, not an actual bank balance.
+Incoming vendor bank entries are append-only `IN` records. They increase the
+vendor balance; an approved linked `OUT` reversal cancels that effect. Outgoing
+transfers remain represented in the legacy vendor ledger and are not counted a
+second time from their mirrored `BankEntry`.
 
 ### `ExchangeMatch`
 
@@ -271,8 +275,7 @@ Deferred screens:
   balances, running totals, filters, CSV/Excel export, print, and mobile layouts.
 - Trace timeline from UTR/receipt through every lot movement to use/return.
 - Day close and reconciliation views.
-- Matching queue: pending amounts, age, vendor-compatible pair selection, and
-  partial/many-to-many match history.
+- Company bank, party/expense, day-close and report views remain unimplemented.
 
 The existing design system and both themes remain. New pages are not implemented
 as placeholders after their phase is approved.
@@ -284,7 +287,9 @@ as placeholders after their phase is approved.
   their storage tables, but it does not add their API routes or UI.
 - G2 partial/many-to-many vendor bank/cash matching and pending-age reporting
   are implemented through explicit `BankEntry` and `ExchangeMatch` records.
-  Matching is a reconciliation link only and does not post money.
+  Incoming bank entries can be posted and matched to cash payments; outgoing
+  transfers can be matched to cash receipts. Matching is a reconciliation link
+  only and does not post money.
 - Phase 4 is shadow data only: it does not switch balance reads or writes to
   the new tables.
 - Phase 5/6 is limited to Home and Office cash: all money paths that affect

@@ -106,6 +106,11 @@ beforeAll(async () => {
     VALUES ('test-accounts','phase3-concurrency-accounts@local.test','test-hash','Concurrency test Accounts','ACCOUNTS',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
     ON CONFLICT ("id") DO NOTHING
   `);
+  await pool.query(`
+    INSERT INTO "User" ("id","email","passwordHash","name","role","createdAt","updatedAt")
+    VALUES ('test-ceo','phase3-concurrency-ceo@local.test','test-hash','Concurrency test CEO','CEO',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+    ON CONFLICT ("id") DO NOTHING
+  `);
 });
 
 describe("concurrent money writes on PostgreSQL", () => {
@@ -244,6 +249,7 @@ describe("concurrent money writes on PostgreSQL", () => {
         purpose: "Matching integration test",
         idempotencyKey: randomUUID(),
       });
+
       expect(transfer.status, JSON.stringify(transfer.body)).toBe(201);
       transferIds.push(transfer.body.id);
     }
@@ -303,6 +309,102 @@ describe("concurrent money writes on PostgreSQL", () => {
     expect(Number(cashMovementCountAfter.rows[0].count)).toBe(Number(cashMovementCount.rows[0].count) + 2);
     expect(matchIds).toHaveLength(3);
     retainAppendOnlyFixture({ vendorId });
+  });
+
+  it("posts incoming bank entries, matches cash payments, and requires reversal approval", async () => {
+    const vendorId = `incoming-bank-vendor-${randomUUID()}`;
+    const custodyId = `incoming-bank-custody-${randomUUID()}`;
+    const date = kolkataDate();
+    const matchAmountPaise = 3000;
+    await createVendor(vendorId);
+    await createCustodyAccount(custodyId);
+    await createOpeningCash({
+      custodyId,
+      openingId: randomUUID(),
+      lotId: `incoming-bank-lot-${randomUUID()}`,
+      amountPaise: 5000,
+      date,
+    });
+
+    const payment = await request(app).post("/vendor-entries").set("x-test-role", "OWNER").send({
+      vendorId,
+      kind: "CASH_PAYMENT",
+      custodyId,
+      date,
+      amountPaise: matchAmountPaise,
+      note: "Cash counterpart for incoming bank payment",
+      idempotencyKey: randomUUID(),
+    });
+    expect(payment.status, JSON.stringify(payment.body)).toBe(201);
+    const cashMovementId = `cash-movement-vendor-payment-${payment.body.id}`;
+    const bankEntryBody = {
+      vendorId,
+      date,
+      amountPaise: matchAmountPaise,
+      utr: `UTR-IN-${randomUUID()}`,
+      purpose: "Incoming bank payment",
+      idempotencyKey: randomUUID(),
+    };
+    const bankEntry = await request(app).post("/bank-entries").set("x-test-role", "ACCOUNTS").send(bankEntryBody);
+    expect(bankEntry.status, JSON.stringify(bankEntry.body)).toBe(201);
+    expect(bankEntry.body.direction).toBe("IN");
+    const replay = await request(app).post("/bank-entries").set("x-test-role", "OWNER").send(bankEntryBody);
+    expect(replay.status, JSON.stringify(replay.body)).toBe(200);
+    expect(replay.body.id).toBe(bankEntry.body.id);
+
+    const beforeMatch = await request(app).get(`/vendors/${vendorId}/ledger`).set("x-test-role", "OWNER");
+    expect(beforeMatch.body.runningPaise).toBe("0");
+    const openingPreview = await request(app).get(`/vendors/${vendorId}/opening-balance`).set("x-test-role", "OWNER");
+    expect(openingPreview.body.currentBalancePaise).toBe("0");
+    const vendorList = await request(app).get("/vendors").set("x-test-role", "OWNER");
+    expect(vendorList.body.items.find((vendor: { id: string }) => vendor.id === vendorId).netPaise).toBe("0");
+    const match = await request(app).post("/exchange-matches").set("x-test-role", "ACCOUNTS").send({
+      bankEntryId: bankEntry.body.id,
+      cashMovementId,
+      amountPaise: matchAmountPaise,
+      date,
+      idempotencyKey: randomUUID(),
+    });
+    expect(match.status, JSON.stringify(match.body)).toBe(201);
+    const afterMatch = await request(app).get(`/vendors/${vendorId}/ledger`).set("x-test-role", "OWNER");
+    expect(afterMatch.body.runningPaise).toBe(beforeMatch.body.runningPaise);
+
+    const blockedEntry = await request(app).post(`/entries/${encodeURIComponent(bankEntry.body.id)}/reverse`)
+      .set("x-test-role", "ACCOUNTS")
+      .send({
+        entity: "BankEntry",
+        reason: "Correct this incoming bank record with its linked payment",
+        idempotencyKey: randomUUID(),
+      });
+    expect(blockedEntry.status).toBe(202);
+    const blockedApproval = await request(app).post(`/reversals/${blockedEntry.body.id}/approve`)
+      .set("x-test-role", "CEO").send({});
+    expect(blockedApproval.status).toBe(409);
+    expect(blockedApproval.body.dependents).toContain(match.body.id);
+
+    const secondEntry = await request(app).post("/bank-entries").set("x-test-role", "OWNER").send({
+      ...bankEntryBody,
+      amountPaise: 2000,
+      utr: `UTR-IN-REV-${randomUUID()}`,
+      idempotencyKey: randomUUID(),
+    });
+    expect(secondEntry.status).toBe(201);
+    const reversalRequest = await request(app).post(`/entries/${encodeURIComponent(secondEntry.body.id)}/reverse`)
+      .set("x-test-role", "ACCOUNTS")
+      .send({
+        entity: "BankEntry",
+        reason: "Correct this unlinked incoming bank entry now",
+        idempotencyKey: randomUUID(),
+      });
+    expect(reversalRequest.status).toBe(202);
+    const approved = await request(app).post(`/reversals/${reversalRequest.body.id}/approve`)
+      .set("x-test-role", "CEO").send({});
+    expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+    const afterReversal = await request(app).get(`/vendors/${vendorId}/ledger`).set("x-test-role", "OWNER");
+    expect(afterReversal.body.runningPaise).toBe("0");
+    const bankReversal = await pool.query(`SELECT "direction","reversesId" FROM "BankEntry" WHERE "reversesId"=$1`, [secondEntry.body.id]);
+    expect(bankReversal.rows).toEqual([{ direction: "OUT", reversesId: secondEntry.body.id }]);
+    retainAppendOnlyFixture({ vendorId, custodyId });
   });
 
   it("keeps a transfer unspendable in transit and rejection restores the same lot", async () => {

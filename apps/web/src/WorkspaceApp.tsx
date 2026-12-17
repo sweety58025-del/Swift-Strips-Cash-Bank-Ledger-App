@@ -80,6 +80,17 @@ function dateInputValue(date: Date) {
   return `${year}-${month}-${day}`;
 }
 
+function indiaDateInputValue(date: Date) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((value) => value.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
 function getDateFilter(label: "This month" | "Last month" | "Last 90 days", today = new Date()): DateFilter {
   const end = new Date(today.getFullYear(), today.getMonth(), today.getDate());
   if (label === "This month") return { from: dateInputValue(new Date(end.getFullYear(), end.getMonth(), 1)), to: dateInputValue(end), label };
@@ -858,6 +869,7 @@ function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
       return;
     }
     const entity = line.type === "TRANSFER" ? "BankTransfer"
+      : line.type === "BANK_ENTRY" ? "BankEntry"
       : line.type === "RECEIPT" ? "CashReceipt" : "VendorLedgerEntry";
     try {
       await api(`/api/entries/${encodeURIComponent(line.id)}/reverse`, {
@@ -869,14 +881,41 @@ function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
       setError(caught instanceof Error ? caught.message : "Unable to request reversal");
     }
   }
+  async function recordIncomingBankEntry() {
+    const amount = window.prompt("Amount received in rupees:", "");
+    if (amount === null) return;
+    const utr = window.prompt("Bank UTR:", "");
+    if (utr === null) return;
+    const purpose = window.prompt("Purpose:", "");
+    if (purpose === null) return;
+    try {
+      const amountPaise = amountToPaise(amount);
+      if (!window.confirm(`Record incoming bank credit of ${rupees(String(amountPaise))} for this vendor?`)) return;
+      await api("/api/bank-entries", {
+        method: "POST",
+        body: JSON.stringify({
+          vendorId: id,
+          date: indiaDateInputValue(new Date()),
+          amountPaise,
+          utr,
+          purpose,
+          idempotencyKey: crypto.randomUUID(),
+        }),
+      });
+      setRefresh((value) => value + 1);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to record bank receipt");
+    }
+  }
   return (
     <main className="workspace-main vendor-detail-page">
-      <header className="page-heading"><div><p className="eyebrow"><a href="#vendors">Vendors</a> / Ledger</p><h1>{ledger.vendor.name}</h1><p>{ledger.vendor.phone ?? "Contact not provided"} · {ledger.vendor.bankName ?? "Bank details not provided"}</p></div><div className="page-actions">{userRole !== "CEO" && <><button className="secondary-button" type="button" onClick={() => setRecordDialog("payment")}><ArrowUpRight size={15} /> Record payment</button><button className="secondary-button" type="button" onClick={() => setRecordDialog("cash")}><ArrowDownLeft size={15} /> Record cash</button></>}<a className="primary-button" href="#exchange"><Plus size={16} /> New exchange</a></div></header>
+      <header className="page-heading"><div><p className="eyebrow"><a href="#vendors">Vendors</a> / Ledger</p><h1>{ledger.vendor.name}</h1><p>{ledger.vendor.phone ?? "Contact not provided"} · {ledger.vendor.bankName ?? "Bank details not provided"}</p></div><div className="page-actions">{userRole !== "CEO" && <><button className="secondary-button" type="button" onClick={() => setRecordDialog("payment")}><ArrowUpRight size={15} /> Record payment</button><button className="secondary-button" type="button" onClick={() => setRecordDialog("cash")}><ArrowDownLeft size={15} /> Record cash</button><button className="secondary-button" type="button" onClick={() => void recordIncomingBankEntry()}>Record bank receipt</button></>}<a className="primary-button" href="#exchange"><Plus size={16} /> New exchange</a></div></header>
       <div className="vendor-detail-grid">
         <div className="vendor-ledger-column">
           <section className="vendor-accounting-summary" aria-label="Vendor ledger summary">
             <article><span>Vendor balance</span><strong>{rupees(ledger.summary.balancePaise)}</strong><small>{ledger.vendor.statusText}</small></article>
             <article><span>Bank paid</span><strong>{rupees(ledger.summary.bankPaidPaise)}</strong><small>Transfers to vendor</small></article>
+            <article><span>Bank received</span><strong>{rupees(ledger.summary.bankReceivedPaise ?? "0")}</strong><small>Incoming bank entries</small></article>
             <article><span>Cash paid</span><strong>{rupees(ledger.summary.cashPaidPaise)}</strong><small>Cash payments</small></article>
             <article><span>Vendor bills</span><strong>{rupees(ledger.summary.vendorBillsPaise)}</strong><small>Value owed to vendor</small></article>
             <article><span>Cash received</span><strong>{rupees(ledger.summary.cashReceivedPaise)}</strong><small>Receipts from vendor</small></article>
@@ -888,14 +927,15 @@ function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
             {tab === "Proofs" || tab === "Notes & disputes" ? <EmptyState title={tab === "Proofs" ? "No proofs attached" : "No dispute notes"} detail="Supporting files and notes will appear here when entries are recorded." /> : !rows.length ? <EmptyState title="No ledger entries yet" detail="Transfers and receipts for this vendor will appear here." action="New exchange" href="#exchange" /> : <div className="vendor-ledger-table"><div className="vendor-ledger-head"><span>Date / reference</span><span>Entry</span><span>Debit</span><span>Credit</span><span>Running balance</span></div>{rows.map((line: any) => {
               const isReversal = line.isReversal || line.state === "REVERSED";
               const isTransfer = line.type === "TRANSFER";
+              const isBankEntry = line.type === "BANK_ENTRY";
               const isCashPayment = line.type === "CASH_PAYMENT";
               const isOpening = line.type === "OPENING";
-              const baseDebit = isTransfer || isCashPayment || (isOpening && BigInt(line.signedPaise) > 0n);
-              const baseCredit = line.type === "RECEIPT" || line.type === "VENDOR_BILL" || (isOpening && BigInt(line.signedPaise) < 0n);
-              const isDebit = isReversal ? baseCredit : baseDebit;
-              const isCredit = isReversal ? baseDebit : baseCredit;
-              const label = isOpening ? "Opening balance b/f" : line.type === "TRANSFER" ? line.utr || "Bank transfer" : line.type === "RECEIPT" ? line.receivedBy || "Cash received" : line.reference || (isCashPayment ? "Cash paid to vendor" : "Vendor bill");
-              const entryType = isOpening ? "Opening" : isReversal ? "Reversal" : isTransfer ? "Transfer" : isCashPayment ? "Cash payment" : line.type === "VENDOR_BILL" ? "Vendor bill" : "Receipt";
+              const baseDebit = isBankEntry ? line.direction === "OUT" : isTransfer || isCashPayment || (isOpening && BigInt(line.signedPaise) > 0n);
+              const baseCredit = isBankEntry ? line.direction === "IN" : line.type === "RECEIPT" || line.type === "VENDOR_BILL" || (isOpening && BigInt(line.signedPaise) < 0n);
+              const isDebit = isBankEntry ? baseDebit : isReversal ? baseCredit : baseDebit;
+              const isCredit = isBankEntry ? baseCredit : isReversal ? baseDebit : baseCredit;
+              const label = isOpening ? "Opening balance b/f" : isBankEntry ? line.utr || (line.direction === "IN" ? "Bank received" : "Bank receipt reversal") : line.type === "TRANSFER" ? line.utr || "Bank transfer" : line.type === "RECEIPT" ? line.receivedBy || "Cash received" : line.reference || (isCashPayment ? "Cash paid to vendor" : "Vendor bill");
+              const entryType = isOpening ? "Opening" : isReversal ? "Reversal" : isBankEntry ? "Bank receipt" : isTransfer ? "Transfer" : isCashPayment ? "Cash payment" : line.type === "VENDOR_BILL" ? "Vendor bill" : "Receipt";
               const canRequestReversal = userRole !== "CEO" && !isReversal && !isOpening;
               const reversalState = line.reversalState?.toLowerCase() ?? "not requested";
               return <div className={`vendor-ledger-row ${isReversal ? "reversed-row" : ""}`} key={line.id}><div><strong>{label}</strong><small>{new Date(line.date).toLocaleDateString("en-IN")} {line.note && `· ${line.note}`} {line.reversesId && `· reverses ${line.reversesId}`} · reversal {reversalState}{canRequestReversal && !["requested", "approved"].includes(reversalState) && <> · <button className="text-button" type="button" onClick={() => void requestReversal(line)}>Request reversal</button></>}</small></div><span className={`entry-type ${isDebit ? "transfer" : "receipt"}`}>{entryType}</span><strong>{isDebit ? rupees(line.amountPaise) : "—"}</strong><strong>{isCredit ? rupees(line.amountPaise) : "—"}</strong><strong>{describeRunning(line.runningPaise)}</strong></div>;

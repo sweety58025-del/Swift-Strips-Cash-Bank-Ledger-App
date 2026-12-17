@@ -34,6 +34,16 @@ const matchSchema = z.object({
   message: "Select exactly one cash receipt or cash payment",
 });
 
+const incomingBankEntrySchema = z.object({
+  vendorId: z.string().min(1),
+  bankAccountId: z.string().min(1).optional(),
+  date: dateSchema,
+  amountPaise: z.number().int().positive().safe(),
+  utr: z.string().trim().min(6).max(128),
+  purpose: z.string().trim().min(1).max(500),
+  idempotencyKey: z.string().uuid(),
+});
+
 function todayInIndia() {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Kolkata",
@@ -63,6 +73,93 @@ export function registerLedgerWorkflowRoutes(
   requireRole: RequireRole,
   audit: Audit,
 ) {
+  app.post("/bank-entries", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
+    const parsed = incomingBankEntrySchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+    const input = parsed.data;
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext($1))`,
+        [`idempotency:BankEntry:${input.idempotencyKey}`],
+      );
+      const previous = await client.query(`
+        SELECT "id","vendorId","bankAccountId","date","amountPaise","utr","purpose","direction"
+        FROM "BankEntry" WHERE "idempotencyKey"=$1
+      `, [input.idempotencyKey]);
+      if (previous.rowCount) {
+        const row = previous.rows[0];
+        const sameContent = row.direction === "IN"
+          && row.vendorId === input.vendorId
+          && row.bankAccountId === (input.bankAccountId ?? null)
+          && (row.date instanceof Date ? row.date.toISOString().slice(0, 10) : String(row.date).slice(0, 10)) === input.date
+          && BigInt(row.amountPaise) === BigInt(input.amountPaise)
+          && row.utr === input.utr
+          && row.purpose === input.purpose;
+        if (!sameContent) throw new WorkflowConflictError("Idempotency key was already used for a different bank entry");
+        await client.query("COMMIT");
+        return res.status(200).json({ id: row.id, idempotent: true });
+      }
+
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext($1))`,
+        [`bank-entry-utr:${input.utr.toUpperCase().replace(/\s+/g, "")}`],
+      );
+      const closed = await client.query(
+        `SELECT 1 FROM "DayClose" WHERE "date"=$1::date AND "status"='APPROVED' LIMIT 1`,
+        [input.date],
+      );
+      if (closed.rowCount) throw new WorkflowConflictError("Cannot post a bank entry on an approved closed day");
+      const vendor = await client.query(
+        `SELECT "status" FROM "Vendor" WHERE "id"=$1 FOR SHARE`,
+        [input.vendorId],
+      );
+      if (!vendor.rowCount) throw new WorkflowConflictError("Vendor not found");
+      if (["NEEDS_REVIEW", "DISPUTED", "BLOCKED"].includes(vendor.rows[0].status)) {
+        throw new WorkflowConflictError("Vendor must be cleared before posting bank entries");
+      }
+      if (input.bankAccountId) {
+        const account = await client.query(
+          `SELECT 1 FROM "BankAccount" WHERE "id"=$1 AND "active"=true FOR SHARE`,
+          [input.bankAccountId],
+        );
+        if (!account.rowCount) throw new WorkflowConflictError("Company bank account not found or inactive");
+      }
+
+      const id = `incoming-bank-${randomUUID()}`;
+      await client.query(`
+        INSERT INTO "BankEntry" (
+          "id","bankAccountId","vendorId","direction","date","amountPaise","utr","purpose",
+          "state","createdById","idempotencyKey","createdAt"
+        ) VALUES ($1,$2,$3,'IN',$4::date,$5,$6,$7,'POSTED',$8,$9,CURRENT_TIMESTAMP)
+      `, [
+        id, input.bankAccountId ?? null, input.vendorId, input.date,
+        input.amountPaise.toString(), input.utr, input.purpose,
+        req.user?.id ?? null, input.idempotencyKey,
+      ]);
+      await audit(req.user?.id, "CREATE_INCOMING_BANK_ENTRY", "BankEntry", id, null, {
+        ...input,
+        amountPaise: input.amountPaise.toString(),
+        direction: "IN",
+      }, req.ip, client);
+      await client.query("COMMIT");
+      return res.status(201).json({ id, direction: "IN", amountPaise: input.amountPaise.toString() });
+    } catch (error) {
+      await client.query("ROLLBACK");
+      const code = (error as { code?: string }).code;
+      if (error instanceof WorkflowConflictError || code === "23505" || code === "23503" || code === "P0001") {
+        return res.status(409).json({
+          error: error instanceof Error ? error.message : "Bank entry conflicts with an existing ledger record",
+        });
+      }
+      console.error("Unable to create incoming bank entry", error);
+      return res.status(500).json({ error: "Unable to create incoming bank entry" });
+    } finally {
+      client.release();
+    }
+  });
+
   app.get("/exchange-matches", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_req, res) => {
     const bankEntries = await pool.query(`
       SELECT entry."id",entry."vendorId",vendor."displayName" AS "vendorName",
@@ -167,7 +264,7 @@ export function registerLedgerWorkflowRoutes(
           && row.cashReceiptId === (input.cashReceiptId ?? null)
           && row.cashMovementId === (input.cashMovementId ?? null)
           && BigInt(row.amountPaise) === BigInt(input.amountPaise)
-          && String(row.date).slice(0, 10) === date;
+          && (row.date instanceof Date ? row.date.toISOString().slice(0, 10) : String(row.date).slice(0, 10)) === date;
         if (!sameContent) throw new WorkflowConflictError("Idempotency key was already used for a different match");
         await client.query("COMMIT");
         return res.status(200).json({ id: row.id, idempotent: true });
