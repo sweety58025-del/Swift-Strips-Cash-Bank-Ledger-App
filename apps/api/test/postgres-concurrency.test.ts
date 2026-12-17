@@ -491,6 +491,109 @@ describe("concurrent money writes on PostgreSQL", () => {
     retainAppendOnlyFixture({ vendorId, custodyId });
   });
 
+  it("stores private, idempotent proofs and keeps their database metadata append-only", async () => {
+    const vendorId = `proof-vendor-${randomUUID()}`;
+    await createVendor(vendorId);
+    const transfer = await request(app).post("/transfers").set("x-test-role", "OWNER").send({
+      vendorId,
+      date: kolkataDate(),
+      amountPaise: 2500,
+      utr: `PROOF-${randomUUID()}`,
+      purpose: "Proof attachment test",
+      idempotencyKey: randomUUID(),
+    });
+    expect(transfer.status, JSON.stringify(transfer.body)).toBe(201);
+    const idempotencyKey = randomUUID();
+    const proofBytes = Buffer.from("%PDF-1.7\nSwift Ledger test proof");
+    const upload = () => request(app).post("/proofs")
+      .set("x-test-role", "OWNER")
+      .field("entityType", "BANK_TRANSFER")
+      .field("entityId", transfer.body.id)
+      .field("idempotencyKey", idempotencyKey)
+      .attach("file", proofBytes, { filename: "bank-proof.pdf", contentType: "application/pdf" });
+
+    const forbidden = await request(app).post("/proofs")
+      .set("x-test-role", "CEO")
+      .field("entityType", "BANK_TRANSFER")
+      .field("entityId", transfer.body.id)
+      .field("idempotencyKey", randomUUID())
+      .attach("file", proofBytes, { filename: "bank-proof.pdf", contentType: "application/pdf" });
+    expect(forbidden.status).toBe(403);
+
+    const created = await upload();
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const duplicate = await upload();
+    expect(duplicate.status).toBe(200);
+    expect(duplicate.body).toMatchObject({ id: created.body.id, idempotent: true });
+
+    const listing = await request(app).get(`/proofs?entityType=BANK_TRANSFER&entityId=${transfer.body.id}`).set("x-test-role", "CEO");
+    expect(listing.status).toBe(200);
+    expect(listing.body.items).toHaveLength(1);
+    const vendorListing = await request(app).get(`/proofs?vendorId=${vendorId}`).set("x-test-role", "CEO");
+    expect(vendorListing.status).toBe(200);
+    expect(vendorListing.body.items.some((proof: { id: string }) => proof.id === created.body.id)).toBe(true);
+    const file = await request(app).get(`/proofs/${created.body.id}/file`).set("x-test-role", "ACCOUNTS");
+    expect(file.status).toBe(200);
+    expect(file.headers["content-type"]).toContain("application/pdf");
+    expect(file.headers["x-content-type-options"]).toBe("nosniff");
+
+    const unsupported = await request(app).post("/proofs")
+      .set("x-test-role", "OWNER")
+      .field("entityType", "BANK_TRANSFER")
+      .field("entityId", transfer.body.id)
+      .field("idempotencyKey", randomUUID())
+      .attach("file", Buffer.from("not a PDF"), { filename: "fake.pdf", contentType: "application/pdf" });
+    expect(unsupported.status).toBe(415);
+    const oversized = await request(app).post("/proofs")
+      .set("x-test-role", "OWNER")
+      .field("entityType", "BANK_TRANSFER")
+      .field("entityId", transfer.body.id)
+      .field("idempotencyKey", randomUUID())
+      .attach("file", Buffer.alloc(10 * 1024 * 1024 + 1), { filename: "large.pdf", contentType: "application/pdf" });
+    expect(oversized.status).toBe(413);
+    await expect(pool.query(`UPDATE "ProofAttachment" SET "originalName"='changed' WHERE "id"=$1`, [created.body.id]))
+      .rejects.toMatchObject({ code: "P0001" });
+  });
+
+  it("exports vendor statements and pending reconciliation as CSV and Excel", async () => {
+    const vendorId = `report-vendor-${randomUUID()}`;
+    await createVendor(vendorId);
+    const date = kolkataDate();
+    const utr = `REPORT-${randomUUID()}`;
+    const transfer = await request(app).post("/transfers").set("x-test-role", "OWNER").send({
+      vendorId,
+      date,
+      amountPaise: 7500,
+      utr,
+      purpose: "Report export test",
+      idempotencyKey: randomUUID(),
+    });
+    expect(transfer.status, JSON.stringify(transfer.body)).toBe(201);
+    const statementCsv = await request(app)
+      .get(`/reports/vendor-statement?vendorId=${vendorId}&format=csv`)
+      .set("x-test-role", "CEO");
+    expect(statementCsv.status).toBe(200);
+    expect(statementCsv.headers["content-disposition"]).toContain(".csv");
+    expect(statementCsv.text).toContain(utr);
+    expect(statementCsv.text).toContain("Running balance (paise)");
+
+    const statementXlsx = await request(app)
+      .get(`/reports/vendor-statement?vendorId=${vendorId}&format=xlsx`)
+      .set("x-test-role", "CEO");
+    expect(statementXlsx.status).toBe(200);
+    expect(statementXlsx.headers["content-type"]).toContain("spreadsheetml.sheet");
+    expect(Number(statementXlsx.headers["content-length"])).toBeGreaterThan(1000);
+
+    const reconciliationCsv = await request(app).get("/reports/reconciliation?format=csv").set("x-test-role", "ACCOUNTS");
+    expect(reconciliationCsv.status).toBe(200);
+    expect(reconciliationCsv.text).toContain(utr);
+    expect(reconciliationCsv.text).toContain("Pending (paise)");
+    const reconciliationXlsx = await request(app).get("/reports/reconciliation?format=xlsx").set("x-test-role", "ACCOUNTS");
+    expect(reconciliationXlsx.status).toBe(200);
+    expect(reconciliationXlsx.headers["content-type"]).toContain("spreadsheetml.sheet");
+    expect(Number(reconciliationXlsx.headers["content-length"])).toBeGreaterThan(1000);
+  });
+
   it("counts, approves, and date-locks a cash close", async () => {
     const date = shiftedDate(kolkataDate(), -200);
     const preview = await request(app).get(`/day-close?date=${date}`).set("x-test-role", "OWNER");

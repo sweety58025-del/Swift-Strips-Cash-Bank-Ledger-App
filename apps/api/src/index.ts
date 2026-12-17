@@ -4,11 +4,14 @@ import cors from "cors";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";
 import bcrypt from "bcryptjs";
+import multer from "multer";
+import ExcelJS from "exceljs";
 import jwt, { JsonWebTokenError } from "jsonwebtoken";
 import { generateSecret, generateURI, verify } from "otplib";
 import pg from "pg";
 import { z } from "zod";
-import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import QRCode from "qrcode";
 import { describeVendorBalance, distributionRemainder, openingSignedPaise } from "./ledger";
@@ -22,6 +25,32 @@ const pool = new pg.Pool({
 });
 const webDistDir = process.env.WEB_DIST_DIR
   ?? (process.env.NODE_ENV === "production" ? resolve(__dirname, "../../web/dist") : undefined);
+const proofStorageDir = resolve(process.env.PROOF_STORAGE_DIR?.trim() || resolve(__dirname, "../private-proofs"));
+const proofMimeTypes = new Set(["application/pdf", "image/png", "image/jpeg"]);
+const proofEntityTables = {
+  BANK_TRANSFER: "BankTransfer",
+  CASH_RECEIPT: "CashReceipt",
+  VENDOR_LEDGER_ENTRY: "VendorLedgerEntry",
+  BANK_ENTRY: "BankEntry",
+  CASH_MOVEMENT: "CashMovement",
+} as const;
+const proofUpload = multer({
+  storage: multer.diskStorage({
+    destination(_req, _file, callback) {
+      mkdir(proofStorageDir, { recursive: true })
+        .then(() => callback(null, proofStorageDir))
+        .catch((error: Error) => callback(error, proofStorageDir));
+    },
+    filename(_req, _file, callback) {
+      callback(null, randomUUID());
+    },
+  }),
+  limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 3, parts: 4, fieldSize: 2048 },
+  fileFilter(_req, file, callback) {
+    if (!proofMimeTypes.has(file.mimetype)) return callback(new Error("Only PDF, PNG, and JPEG proof files are accepted."));
+    callback(null, true);
+  },
+});
 const dummyPasswordHash = bcrypt.hashSync(randomBytes(32).toString("hex"), 12);
 app.use(helmet());
 app.use(cors({ origin: process.env.WEB_ORIGIN ?? "http://localhost:5173", credentials: true }));
@@ -140,6 +169,65 @@ function requireRole(...roles: Role[]) {
       next();
     });
   };
+}
+
+function receiveProofFile(req: Request, res: Response, next: NextFunction) {
+  proofUpload.single("file")(req, res, (error) => {
+    if (!error) return next();
+    if (error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({ error: "Proof files must be 10 MiB or smaller." });
+    }
+    return res.status(400).json({ error: error.message || "Unable to receive proof file." });
+  });
+}
+
+async function removeStagedProof(filePath: string | undefined) {
+  if (!filePath) return;
+  try {
+    await rm(filePath, { force: true });
+  } catch (error) {
+    console.error("Unable to remove staged proof file", error);
+  }
+}
+
+async function inspectProofFile(filePath: string) {
+  const contents = await readFile(filePath);
+  let mimeType: string | undefined;
+  if (contents.subarray(0, 5).toString("ascii") === "%PDF-") mimeType = "application/pdf";
+  else if (contents.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) mimeType = "image/png";
+  else if (contents[0] === 0xff && contents[1] === 0xd8 && contents[2] === 0xff) mimeType = "image/jpeg";
+  if (!mimeType) throw new Error("The uploaded file does not have a supported PDF, PNG, or JPEG signature.");
+  return { contents, mimeType, sha256: createHash("sha256").update(contents).digest("hex") };
+}
+
+function csvCell(value: unknown) {
+  const text = String(value ?? "");
+  const spreadsheetSafe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+  return `"${spreadsheetSafe.replaceAll('"', '""')}"`;
+}
+
+async function sendTabularReport(
+  res: Response,
+  filename: string,
+  format: "csv" | "xlsx",
+  headers: string[],
+  rows: Array<Array<string | number>>,
+) {
+  if (format === "csv") {
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}.csv"`);
+    return res.send([headers, ...rows].map((row) => row.map(csvCell).join(",")).join("\r\n"));
+  }
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Report");
+  sheet.addRow(headers);
+  for (const row of rows) sheet.addRow(row.map((value) => String(value)));
+  sheet.getRow(1).font = { bold: true };
+  sheet.views = [{ state: "frozen", ySplit: 1 }];
+  const buffer = await workbook.xlsx.writeBuffer();
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  res.setHeader("Content-Disposition", `attachment; filename="${filename}.xlsx"`);
+  return res.send(Buffer.from(buffer));
 }
 
 async function audit(userId: string | undefined, action: string, entity: string, entityId: string | undefined, beforeJson: unknown = null, afterJson: unknown = null, ip?: string, client?: pg.PoolClient) {
@@ -1207,7 +1295,17 @@ app.get("/dashboard/summary", requireRole("OWNER", "CEO", "ACCOUNTS"), async (re
   `)).rows[0].count);
   const openApprovals = BigInt((await pool.query(`SELECT COALESCE(COUNT(*),0) AS count FROM "Reversal" WHERE "state"='REQUESTED'`)).rows[0].count);
   const disputed = BigInt((await pool.query(`SELECT COALESCE(COUNT(*),0) AS count FROM "Vendor" WHERE "status"='DISPUTED'`)).rows[0].count);
-  const missingProofs = BigInt((await pool.query(`SELECT COUNT(*) AS count FROM "BankTransfer" WHERE "isReversal"=false AND "state"!='REVERSED' AND "amountPaise">1000000 AND "proofUrl" IS NULL`)).rows[0].count);
+  const missingProofs = BigInt((await pool.query(`
+    SELECT
+      (SELECT COUNT(*) FROM "BankTransfer" transfer
+       WHERE transfer."isReversal"=false AND transfer."state"<>'REVERSED' AND transfer."amountPaise">1000000
+         AND transfer."proofUrl" IS NULL
+         AND NOT EXISTS (SELECT 1 FROM "ProofAttachment" proof WHERE proof."entityType"='BANK_TRANSFER' AND proof."entityId"=transfer."id"))
+      + (SELECT COUNT(*) FROM "BankEntry" entry
+         WHERE entry."legacyBankTransferId" IS NULL AND entry."reversesId" IS NULL AND entry."state"='POSTED'
+           AND entry."direction"='OUT' AND entry."amountPaise">1000000
+           AND NOT EXISTS (SELECT 1 FROM "ProofAttachment" proof WHERE proof."entityType"='BANK_ENTRY' AND proof."entityId"=entry."id")) AS count
+  `)).rows[0].count);
   const backdatedEntries = BigInt((await pool.query(`SELECT (SELECT COUNT(*) FROM "BankTransfer" WHERE "date"::date < CURRENT_DATE AND "isReversal"=false) + (SELECT COUNT(*) FROM "CashReceipt" WHERE "date"::date < CURRENT_DATE AND "isReversal"=false) AS count`)).rows[0].count);
   const dayNotClosed = BigInt((await pool.query(`SELECT CASE WHEN EXISTS(SELECT 1 FROM "DayClose" WHERE "date"::date=CURRENT_DATE AND "status"='APPROVED') THEN 0 ELSE 1 END AS count`)).rows[0].count);
   const activity = (await pool.query(`
@@ -1428,6 +1526,155 @@ app.get("/bank-accounts/:id/ledger", requireRole("OWNER", "CEO", "ACCOUNTS"), as
     currentPaise: running.toString(),
     items: lines,
   });
+});
+
+app.post("/proofs", requireRole("OWNER", "ACCOUNTS"), receiveProofFile, async (req, res) => {
+  const file = req.file;
+  if (!file) return res.status(400).json({ error: "Select one proof file to upload." });
+  const parsed = z.object({
+    entityType: z.enum(["BANK_TRANSFER", "CASH_RECEIPT", "VENDOR_LEDGER_ENTRY", "BANK_ENTRY", "CASH_MOVEMENT"]),
+    entityId: z.string().trim().min(1).max(200),
+    idempotencyKey: z.string().uuid(),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    await removeStagedProof(file.path);
+    return res.status(400).json(parsed.error.flatten());
+  }
+  let inspected: Awaited<ReturnType<typeof inspectProofFile>>;
+  try {
+    inspected = await inspectProofFile(file.path);
+  } catch (error) {
+    await removeStagedProof(file.path);
+    return res.status(415).json({ error: error instanceof Error ? error.message : "Unsupported proof file." });
+  }
+  if (inspected.mimeType !== file.mimetype) {
+    await removeStagedProof(file.path);
+    return res.status(415).json({ error: "The file content does not match its declared PDF, PNG, or JPEG type." });
+  }
+  const originalName = file.originalname.normalize("NFC").replace(/[\/\\\u0000-\u001f\u007f]/g, "_").slice(0, 180) || "proof";
+  const { entityType, entityId, idempotencyKey } = parsed.data;
+  const client = await pool.connect().catch(async (error: unknown) => {
+    await removeStagedProof(file.path);
+    throw error;
+  });
+  try {
+    await client.query("BEGIN");
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`idempotency:ProofAttachment:${idempotencyKey}`]);
+    const previous = await client.query(`
+      SELECT "id","entityType","entityId","sha256","mimeType","sizeBytes"
+      FROM "ProofAttachment" WHERE "idempotencyKey"=$1 FOR SHARE
+    `, [idempotencyKey]);
+    if (previous.rowCount) {
+      const existing = previous.rows[0];
+      await client.query("COMMIT");
+      await removeStagedProof(file.path);
+      if (existing.entityType !== entityType || existing.entityId !== entityId
+        || existing.sha256 !== inspected.sha256 || existing.mimeType !== inspected.mimeType
+        || Number(existing.sizeBytes) !== file.size) {
+        return res.status(409).json({ error: "This idempotency key was already used for a different proof upload." });
+      }
+      return res.status(200).json({ id: existing.id, idempotent: true });
+    }
+    const targetTable = proofEntityTables[entityType];
+    const target = await client.query(`SELECT "id" FROM "${targetTable}" WHERE "id"=$1 FOR KEY SHARE`, [entityId]);
+    if (!target.rowCount) {
+      await client.query("ROLLBACK");
+      await removeStagedProof(file.path);
+      return res.status(404).json({ error: "The ledger entry for this proof was not found." });
+    }
+    const id = `proof-${randomUUID()}`;
+    await client.query(`
+      INSERT INTO "ProofAttachment" (
+        "id","entityType","entityId","storageKey","originalName","mimeType","sizeBytes","sha256","idempotencyKey","uploadedById","createdAt"
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,CURRENT_TIMESTAMP)
+    `, [id, entityType, entityId, file.filename, originalName, inspected.mimeType, file.size, inspected.sha256, idempotencyKey, req.user?.id]);
+    await audit(req.user?.id, "UPLOAD_PROOF", entityType, entityId, null, {
+      proofId: id,
+      originalName,
+      mimeType: inspected.mimeType,
+      sizeBytes: file.size,
+    }, req.ip, client);
+    await client.query("COMMIT");
+    return res.status(201).json({ id, entityType, entityId, originalName, mimeType: inspected.mimeType, sizeBytes: file.size });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    await removeStagedProof(file.path);
+    if ((error as { code?: string }).code === "23505") return res.status(409).json({ error: "A proof with this idempotency key already exists." });
+    console.error("Unable to save proof metadata", error);
+    return res.status(500).json({ error: "Unable to save proof metadata." });
+  } finally {
+    client.release();
+  }
+});
+
+app.get("/proofs", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
+  const query = z.object({
+    vendorId: z.string().trim().min(1).max(200).optional(),
+    entityType: z.enum(["BANK_TRANSFER", "CASH_RECEIPT", "VENDOR_LEDGER_ENTRY", "BANK_ENTRY", "CASH_MOVEMENT"]).optional(),
+    entityId: z.string().trim().min(1).max(200).optional(),
+  }).safeParse(req.query);
+  if (!query.success) return res.status(400).json(query.error.flatten());
+  if (query.data.vendorId && !query.data.entityType && !query.data.entityId) {
+    const result = await pool.query(`
+      SELECT proof."id",proof."entityType",proof."entityId",proof."originalName",proof."mimeType",proof."sizeBytes",proof."createdAt",
+        target."entityLabel",target."date"::text AS "entryDate",target."amountPaise"::text AS "amountPaise"
+      FROM "ProofAttachment" proof
+      JOIN (
+        SELECT 'BANK_TRANSFER' AS "entityType","id","vendorId","date","amountPaise",COALESCE(NULLIF("utr",''),"purpose") AS "entityLabel" FROM "BankTransfer"
+        UNION ALL SELECT 'CASH_RECEIPT',"id","vendorId","date","amountPaise",COALESCE(NULLIF("receivedBy",''),"purpose") FROM "CashReceipt"
+        UNION ALL SELECT 'VENDOR_LEDGER_ENTRY',"id","vendorId","date","amountPaise",COALESCE(NULLIF("reference",''),"note","kind"::text) FROM "VendorLedgerEntry"
+        UNION ALL SELECT 'BANK_ENTRY',"id","vendorId","date","amountPaise",COALESCE(NULLIF("utr",''),"purpose") FROM "BankEntry"
+        UNION ALL SELECT 'CASH_MOVEMENT',"id","vendorId","effectiveDate","amountPaise",COALESCE(NULLIF("purpose",''),"type") FROM "CashMovement"
+      ) target ON target."entityType"=proof."entityType" AND target."id"=proof."entityId"
+      WHERE target."vendorId"=$1
+      ORDER BY proof."createdAt" DESC,proof."id"
+    `, [query.data.vendorId]);
+    return res.json({ items: result.rows.map((row) => ({ ...row, sizeBytes: Number(row.sizeBytes), downloadUrl: `/api/proofs/${row.id}/file` })) });
+  }
+  if (!query.data.entityType || !query.data.entityId || query.data.vendorId) {
+    return res.status(400).json({ error: "Provide either a vendorId or both entityType and entityId." });
+  }
+  const targetTable = proofEntityTables[query.data.entityType];
+  const target = await pool.query(`SELECT "id" FROM "${targetTable}" WHERE "id"=$1`, [query.data.entityId]);
+  if (!target.rowCount) return res.status(404).json({ error: "The ledger entry was not found." });
+  const result = await pool.query(`
+    SELECT proof."id",proof."entityType",proof."entityId",proof."originalName",proof."mimeType",proof."sizeBytes",proof."createdAt",
+      actor."name" AS "uploadedBy"
+    FROM "ProofAttachment" proof LEFT JOIN "User" actor ON actor."id"=proof."uploadedById"
+    WHERE proof."entityType"=$1 AND proof."entityId"=$2
+    ORDER BY proof."createdAt",proof."id"
+  `, [query.data.entityType, query.data.entityId]);
+  return res.json({ items: result.rows.map((row) => ({ ...row, sizeBytes: Number(row.sizeBytes), downloadUrl: `/api/proofs/${row.id}/file` })) });
+});
+
+app.get("/proofs/:id/file", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
+  const result = await pool.query(`
+    SELECT "id","storageKey","mimeType","sha256" FROM "ProofAttachment" WHERE "id"=$1
+  `, [req.params.id]);
+  if (!result.rowCount) return res.status(404).json({ error: "Proof not found." });
+  const proof = result.rows[0];
+  const extension = proof.mimeType === "application/pdf" ? "pdf" : proof.mimeType === "image/png" ? "png" : proof.mimeType === "image/jpeg" ? "jpg" : null;
+  if (!extension || !/^[0-9a-f-]{36}$/.test(proof.storageKey)) {
+    console.error("Proof metadata contains an invalid storage key or file type", proof.id);
+    return res.status(500).json({ error: "Proof storage metadata is invalid." });
+  }
+  let contents: Buffer;
+  try {
+    contents = await readFile(resolve(proofStorageDir, proof.storageKey));
+  } catch (error) {
+    console.error("Unable to read stored proof", proof.id, error);
+    return res.status(500).json({ error: "The proof file is missing from private storage." });
+  }
+  if (createHash("sha256").update(contents).digest("hex") !== proof.sha256) {
+    console.error("Stored proof checksum does not match metadata", proof.id);
+    return res.status(500).json({ error: "The proof file failed its integrity check." });
+  }
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+  res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Content-Disposition", `inline; filename="proof-${proof.id}.${extension}"`);
+  res.type(proof.mimeType).send(contents);
 });
 
 app.get("/parties", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_req, res) => {
@@ -2192,6 +2439,172 @@ app.get("/vendors/:id/ledger", requireRole("OWNER", "CEO", "ACCOUNTS"), async (r
       cashReceivedPaise: sumActive("RECEIPT").toString(),
     },
   });
+});
+
+app.get("/reports/vendor-statement", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
+  const parsed = z.object({
+    vendorId: z.string().trim().min(1).max(200),
+    from: z.string().refine(isValidDateInput, "Invalid start date").optional(),
+    to: z.string().refine(isValidDateInput, "Invalid end date").optional(),
+    format: z.enum(["csv", "xlsx"]).default("csv"),
+  }).refine((value) => !value.from || !value.to || value.from <= value.to, "Start date must not be after end date").safeParse(req.query);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  const { vendorId, from, to, format } = parsed.data;
+  const vendor = await pool.query(`SELECT "displayName" FROM "Vendor" WHERE "id"=$1`, [vendorId]);
+  if (!vendor.rowCount) return res.status(404).json({ error: "Vendor not found." });
+  const opening = await pool.query(`
+    SELECT "direction","amountPaise"::text,"asOfDate"::text
+    FROM "OpeningBalance" WHERE "vendorId"=$1 AND "state"='ACTIVE' LIMIT 1
+  `, [vendorId]);
+  const openingSigned = opening.rowCount
+    ? openingSignedPaise(opening.rows[0].direction, BigInt(opening.rows[0].amountPaise))
+    : 0n;
+  const entries = await pool.query(`
+    SELECT * FROM (
+      SELECT "id","vendorId","date"::date AS "date","amountPaise"::text,'TRANSFER'::text AS "type",'OUT'::text AS "direction",
+        "utr" AS "reference","state"::text AS "state","isReversal","purpose","createdAt"
+      FROM "BankTransfer" WHERE "vendorId"=$1
+      UNION ALL
+      SELECT "id","vendorId","date"::date,"amountPaise"::text,'RECEIPT'::text,'IN'::text,
+        "receivedBy","state"::text,"isReversal","purpose","createdAt"
+      FROM "CashReceipt" WHERE "vendorId"=$1
+      UNION ALL
+      SELECT "id","vendorId","date"::date,"amountPaise"::text,"kind"::text,
+        CASE WHEN "kind"='CASH_PAYMENT' THEN 'OUT' ELSE 'IN' END::text,
+        COALESCE("reference","note"),"state"::text,"isReversal",COALESCE("note","reference"),"createdAt"
+      FROM "VendorLedgerEntry" WHERE "vendorId"=$1
+      UNION ALL
+      SELECT "id","vendorId","date"::date,"amountPaise"::text,'BANK_ENTRY'::text,"direction"::text,
+        "utr","state"::text,("reversesId" IS NOT NULL),"purpose","createdAt"
+      FROM "BankEntry" WHERE "vendorId"=$1 AND "legacyBankTransferId" IS NULL
+    ) entries
+    ORDER BY "date","createdAt","id"
+  `, [vendorId]);
+  let running = openingSigned;
+  let openingPaise: bigint | undefined;
+  const rows: Array<Array<string | number>> = [];
+  for (const entry of entries.rows) {
+    const date = String(entry.date).slice(0, 10);
+    if (from && date < from) {
+      running += statementDelta(entry);
+      continue;
+    }
+    if (to && date > to) break;
+    if (openingPaise === undefined) openingPaise = running;
+    const delta = statementDelta(entry);
+    running += delta;
+    rows.push([
+      date,
+      entry.type,
+      entry.direction,
+      entry.reference ?? "",
+      String(entry.amountPaise),
+      delta.toString(),
+      running.toString(),
+      entry.state,
+      entry.purpose ?? "",
+    ]);
+  }
+  openingPaise ??= running;
+  const reportRows: Array<Array<string | number>> = [
+    [from ?? "", "BALANCE_FORWARD", "", "", "0", "0", openingPaise.toString(), "", ""],
+    ...rows,
+    [to ?? "", "CLOSING_BALANCE", "", "", "0", "0", running.toString(), "", ""],
+  ];
+  return sendTabularReport(
+    res,
+    "swift-vendor-statement",
+    format,
+    ["Date", "Type", "Direction", "Reference", "Amount (paise)", "Signed change (paise)", "Running balance (paise)", "State", "Purpose"],
+    reportRows,
+  );
+});
+
+function statementDelta(entry: {
+  amountPaise: string;
+  type: string;
+  direction: string;
+  isReversal: boolean;
+  state: string;
+}) {
+  if (entry.state === "REVERSED") return 0n;
+  const amount = BigInt(entry.amountPaise);
+  if (entry.type === "BANK_ENTRY") return entry.direction === "IN" ? amount : -amount;
+  const outgoing = entry.type === "TRANSFER" || entry.type === "CASH_PAYMENT";
+  const delta = outgoing ? -amount : amount;
+  return entry.isReversal ? -delta : delta;
+}
+
+app.get("/reports/reconciliation", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
+  const parsed = z.object({
+    from: z.string().refine(isValidDateInput, "Invalid start date").optional(),
+    to: z.string().refine(isValidDateInput, "Invalid end date").optional(),
+    format: z.enum(["csv", "xlsx"]).default("csv"),
+  }).refine((value) => !value.from || !value.to || value.from <= value.to, "Start date must not be after end date").safeParse(req.query);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  const { from, to, format } = parsed.data;
+  const result = await pool.query(`
+    SELECT * FROM (
+      SELECT 'BANK'::text AS "side",vendor."displayName" AS "vendorName",entry."direction"::text AS "direction",
+        'BANK_ENTRY'::text AS "entryType",entry."date"::date AS "date",entry."utr" AS "reference",
+        entry."amountPaise"::text AS "amountPaise",COALESCE(matches."matchedPaise",0)::text AS "matchedPaise",
+        (entry."amountPaise"-COALESCE(matches."matchedPaise",0))::text AS "pendingPaise",
+        (CURRENT_DATE-entry."date"::date)::int AS "ageDays",entry."id" AS "entryId"
+      FROM "BankEntry" entry JOIN "Vendor" vendor ON vendor."id"=entry."vendorId"
+      LEFT JOIN LATERAL (
+        SELECT SUM(match."amountPaise") AS "matchedPaise"
+        FROM "ExchangeMatch" match
+        WHERE match."bankEntryId"=entry."id" AND match."reversesId" IS NULL
+          AND NOT EXISTS (SELECT 1 FROM "ExchangeMatch" reversal WHERE reversal."reversesId"=match."id")
+      ) matches ON true
+      WHERE entry."state"='POSTED' AND entry."reversesId" IS NULL
+        AND ($1::date IS NULL OR entry."date">=$1::date) AND ($2::date IS NULL OR entry."date"<=$2::date)
+        AND entry."amountPaise">COALESCE(matches."matchedPaise",0)
+      UNION ALL
+      SELECT 'CASH',vendor."displayName",'OUT','CASH_RECEIPT',cash."date"::date,
+        COALESCE(NULLIF(cash."receivedBy",''),cash."purpose"),cash."amountPaise"::text,
+        COALESCE(matches."matchedPaise",0)::text,(cash."amountPaise"-COALESCE(matches."matchedPaise",0))::text,
+        (CURRENT_DATE-cash."date"::date)::int,cash."id"
+      FROM "CashReceipt" cash JOIN "Vendor" vendor ON vendor."id"=cash."vendorId"
+      LEFT JOIN LATERAL (
+        SELECT SUM(match."amountPaise") AS "matchedPaise"
+        FROM "ExchangeMatch" match
+        WHERE match."cashReceiptId"=cash."id" AND match."reversesId" IS NULL
+          AND NOT EXISTS (SELECT 1 FROM "ExchangeMatch" reversal WHERE reversal."reversesId"=match."id")
+      ) matches ON true
+      WHERE cash."state"<>'REVERSED' AND cash."isReversal"=false
+        AND ($1::date IS NULL OR cash."date">=$1::date) AND ($2::date IS NULL OR cash."date"<=$2::date)
+        AND cash."amountPaise">COALESCE(matches."matchedPaise",0)
+      UNION ALL
+      SELECT 'CASH',vendor."displayName",'IN','CASH_PAYMENT',movement."effectiveDate"::date,
+        COALESCE(NULLIF(movement."purpose",''),movement."id"),movement."amountPaise"::text,
+        COALESCE(matches."matchedPaise",0)::text,(movement."amountPaise"-COALESCE(matches."matchedPaise",0))::text,
+        (CURRENT_DATE-movement."effectiveDate")::int,movement."id"
+      FROM "CashMovement" movement JOIN "Vendor" vendor ON vendor."id"=movement."vendorId"
+      LEFT JOIN LATERAL (
+        SELECT SUM(match."amountPaise") AS "matchedPaise"
+        FROM "ExchangeMatch" match
+        WHERE match."cashMovementId"=movement."id" AND match."reversesId" IS NULL
+          AND NOT EXISTS (SELECT 1 FROM "ExchangeMatch" reversal WHERE reversal."reversesId"=match."id")
+      ) matches ON true
+      WHERE movement."type"='PAYMENT' AND movement."reversesId" IS NULL
+        AND NOT EXISTS (SELECT 1 FROM "CashMovement" reversal WHERE reversal."reversesId"=movement."id")
+        AND ($1::date IS NULL OR movement."effectiveDate">=$1::date) AND ($2::date IS NULL OR movement."effectiveDate"<=$2::date)
+        AND movement."amountPaise">COALESCE(matches."matchedPaise",0)
+    ) reconciliation
+    ORDER BY "date","vendorName","entryId"
+  `, [from ?? null, to ?? null]);
+  const rows = result.rows.map((row) => [
+    row.side, row.vendorName, row.direction, row.entryType, String(row.date).slice(0, 10), row.reference ?? "",
+    String(row.amountPaise), String(row.matchedPaise), String(row.pendingPaise), Number(row.ageDays), row.entryId,
+  ]);
+  return sendTabularReport(
+    res,
+    "swift-reconciliation",
+    format,
+    ["Side", "Vendor", "Direction", "Entry type", "Date", "Reference", "Amount (paise)", "Matched (paise)", "Pending (paise)", "Age (days)", "Entry ID"],
+    rows,
+  );
 });
 
 const transferSchema = z.object({ vendorId: z.string(), date: z.string().refine(isValidDateInput, "Invalid date"), amountPaise: z.number().int().positive(), utr: z.string().trim().min(6), bankAccountId: z.string().min(1).optional(), purpose: z.string().min(1), invoiceNo: z.string().optional(), idempotencyKey: z.string().uuid() });

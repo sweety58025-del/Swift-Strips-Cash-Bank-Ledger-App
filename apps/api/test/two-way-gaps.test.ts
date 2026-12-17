@@ -436,31 +436,6 @@ describe("two-way ledger gap reproductions", () => {
     });
   });
 
-  it.fails("G13 (deferred: proof attachments in the first release): persists submitted proof references on a bank transfer", async () => {
-    mockClient(async (sql) => {
-      if (sql.includes('FROM "Vendor" v')) {
-        return { rows: [{ status: "ACTIVE", vendorBankAccountId: null }], rowCount: 1 };
-      }
-      if (sql.includes('FROM "BankAccount"')) return { rows: [{ id: "bank-1" }], rowCount: 1 };
-      return { rows: [], rowCount: 0 };
-    });
-
-    await request(app).post("/transfers").set("x-test-role", "OWNER").send({
-      vendorId: "vendor-1",
-      date: "2026-12-10",
-      amountPaise: 10000,
-      utr: "UTR-PROOF-0001",
-      bankAccountId: "bank-1",
-      purpose: "Site expense",
-      proofUrl: "private://proof/transfer-1",
-      idempotencyKey: "00000000-0000-4000-8000-000000000113",
-    });
-
-    const transferInsert = clientQuery.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO "BankTransfer"'));
-    expect(String(transferInsert?.[0])).toContain('"proofUrl"');
-    expect(transferInsert?.[1]).toContain("private://proof/transfer-1");
-  });
-
   it("G14: creates Home and Office custody accounts from migrations without a seed", async () => {
     const result = await pool.query(`
       SELECT COUNT(*) AS count FROM "CustodyAccount"

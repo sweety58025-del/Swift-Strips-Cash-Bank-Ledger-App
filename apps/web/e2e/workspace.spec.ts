@@ -988,6 +988,63 @@ test("shows vendor ledger balance summaries and actionable record buttons", asyn
   await expect(page.getByRole("dialog", { name: "Single Ledger Entry" })).toBeVisible();
 });
 
+test("uploads and views proof for a vendor ledger entry", async ({ page }) => {
+  let uploaded = false;
+  let uploadContentType = "";
+  await page.route("**/api/vendors/vendor-1/ledger", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({
+      vendor: { id: "vendor-1", name: "Example Supplier", status: "ACTIVE", accountNoLast4: null, phone: null, statusText: "Settled" },
+      lines: [{ id: "transfer-1", type: "TRANSFER", date: "2026-12-10", amountPaise: "2500", utr: "UTR-PROOF", state: "POSTED", isReversal: false, runningPaise: "-2500" }],
+      runningPaise: "-2500",
+      summary: { balancePaise: "-2500", bankPaidPaise: "2500", cashPaidPaise: "0", vendorBillsPaise: "0", cashReceivedPaise: "0" },
+    }),
+  }));
+  await page.route("**/api/proofs*", async (route) => {
+    if (route.request().method() === "POST") {
+      uploaded = true;
+      uploadContentType = route.request().headers()["content-type"];
+      await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ id: "proof-1" }) });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: uploaded ? [{
+        id: "proof-1",
+        originalName: "bank-proof.pdf",
+        entityLabel: "UTR-PROOF",
+        entryDate: "2026-12-10",
+        amountPaise: "2500",
+        sizeBytes: 32,
+        downloadUrl: "/api/proofs/proof-1/file",
+      }] : [] }),
+    });
+  });
+  await page.route("**/api/proofs/proof-1/file", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/pdf",
+    body: "%PDF-1.7\nproof",
+  }));
+  await page.goto("/#vendor/vendor-1");
+  await page.getByRole("button", { name: "Proofs", exact: true }).click();
+  await page.getByLabel("Ledger entry").selectOption("transfer-1");
+  await page.locator('input[type="file"]').setInputFiles({
+    name: "bank-proof.pdf",
+    mimeType: "application/pdf",
+    buffer: Buffer.from("%PDF-1.7\nproof"),
+  });
+  await page.getByRole("button", { name: "Upload proof" }).click();
+  await expect(page.getByText("bank-proof.pdf")).toBeVisible();
+  expect(uploaded).toBe(true);
+  expect(uploadContentType).toContain("multipart/form-data");
+  const popupPromise = page.waitForEvent("popup");
+  await page.getByRole("link", { name: "View" }).click();
+  const popup = await popupPromise;
+  await expect(popup).toHaveURL(/\/api\/proofs\/proof-1\/file$/);
+});
+
 test("adds vendor bank details after vendor creation", async ({ page }) => {
   let submitted: Record<string, unknown> | undefined;
   await page.route("**/api/vendors/vendor-1/ledger", (route) => route.fulfill({

@@ -105,7 +105,8 @@ function getDateFilter(label: "This month" | "Last month" | "Last 90 days", toda
 }
 
 async function api(path: string, options?: RequestInit) {
-  const response = await fetch(path, { ...options, cache: "no-store", headers: { "Content-Type": "application/json", ...options?.headers }, credentials: "include" });
+  const isFormData = options?.body instanceof FormData;
+  const response = await fetch(path, { ...options, cache: "no-store", headers: isFormData ? options?.headers : { "Content-Type": "application/json", ...options?.headers }, credentials: "include" });
   if (!response.ok) {
     let message = "Request failed";
     let details: string[] | undefined;
@@ -846,7 +847,20 @@ function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
   const [recordDialog, setRecordDialog] = useState<"payment" | "cash" | "entry" | null>(null);
   const [bankDetailsOpen, setBankDetailsOpen] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  const [proofs, setProofs] = useState<any[]>([]);
+  const [proofRefresh, setProofRefresh] = useState(0);
+  const [proofEntryId, setProofEntryId] = useState("");
+  const [proofFile, setProofFile] = useState<File | null>(null);
+  const [proofError, setProofError] = useState("");
+  const [proofSaving, setProofSaving] = useState(false);
   useEffect(() => { setLedger(undefined); setError(""); api(`/api/vendors/${id}/ledger`).then(setLedger).catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load ledger")); }, [id, refresh]);
+  useEffect(() => {
+    if (tab !== "Proofs") return;
+    setProofError("");
+    api(`/api/proofs?vendorId=${encodeURIComponent(id)}`)
+      .then((response) => setProofs(response.items))
+      .catch((caught) => setProofError(caught instanceof Error ? caught.message : "Unable to load proofs"));
+  }, [tab, id, proofRefresh]);
   if (error) return <main className="workspace-main"><section className="panel error-state" role="alert"><h2>Could not load vendor ledger</h2><p>{error}</p><button className="secondary-button" onClick={() => location.reload()}>Retry</button></section></main>;
   if (!ledger) return <main className="workspace-main"><div className="panel skeleton-card" /></main>;
   const rows = ledger.lines.filter((line: any) => tab === "Ledger" || (tab === "Transfers" && line.type === "TRANSFER") || (tab === "Receipts" && line.type === "RECEIPT") || (tab === "Manual entries" && ["CASH_PAYMENT", "VENDOR_BILL"].includes(line.type)));
@@ -923,6 +937,34 @@ function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
       setError(caught instanceof Error ? caught.message : "Unable to record bank receipt");
     }
   }
+  async function uploadVendorProof(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const targetLine = ledger.lines.find((line: any) => line.id === proofEntryId);
+    if (!targetLine || !proofFile) {
+      setProofError("Select a ledger entry and a proof file.");
+      return;
+    }
+    const entityType = targetLine.type === "TRANSFER" ? "BANK_TRANSFER"
+      : targetLine.type === "RECEIPT" ? "CASH_RECEIPT"
+      : targetLine.type === "BANK_ENTRY" ? "BANK_ENTRY" : "VENDOR_LEDGER_ENTRY";
+    const formData = new FormData();
+    formData.set("file", proofFile);
+    formData.set("entityType", entityType);
+    formData.set("entityId", targetLine.id);
+    formData.set("idempotencyKey", crypto.randomUUID());
+    setProofSaving(true);
+    setProofError("");
+    try {
+      await api("/api/proofs", { method: "POST", body: formData });
+      setProofFile(null);
+      setProofRefresh((value) => value + 1);
+    } catch (caught) {
+      setProofError(caught instanceof Error ? caught.message : "Unable to upload proof");
+    } finally {
+      setProofSaving(false);
+    }
+  }
+  const proofLines = ledger.lines.filter((line: any) => ["TRANSFER", "RECEIPT", "BANK_ENTRY", "CASH_PAYMENT", "VENDOR_BILL"].includes(line.type));
   return (
     <main className="workspace-main vendor-detail-page">
       <header className="page-heading"><div><p className="eyebrow"><a href="#vendors">Vendors</a> / Ledger</p><h1>{ledger.vendor.name}</h1><p>{ledger.vendor.phone ?? "Contact not provided"} · {ledger.vendor.bankName ?? "Bank details not provided"}</p></div><div className="page-actions">{userRole !== "CEO" && <><button className="secondary-button" type="button" onClick={() => setRecordDialog("payment")}><ArrowUpRight size={15} /> Record payment</button><button className="secondary-button" type="button" onClick={() => setRecordDialog("cash")}><ArrowDownLeft size={15} /> Record cash</button><button className="secondary-button" type="button" onClick={() => void recordIncomingBankEntry()}>Record bank receipt</button></>}<a className="primary-button" href="#exchange"><Plus size={16} /> New exchange</a></div></header>
@@ -940,7 +982,22 @@ function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
           <section className="vendor-summary-panel panel"><div><span className="eyebrow">Current vendor position</span><strong className="vendor-balance-text">{ledger.vendor.statusText}</strong></div><div className="vendor-summary-actions"><span className={`status-chip ${ledger.vendor.status.toLowerCase()}`}>{ledger.vendor.status.toLowerCase()}</span><button className="icon-button" aria-label="More vendor actions"><MoreHorizontal size={18} /></button></div></section>
           <section className="panel ledger-data-panel">
             <div className="ledger-tabs">{["Ledger", "Transfers", "Receipts", "Manual entries", "Proofs", "Notes & disputes"].map((item) => <button className={tab === item ? "active" : ""} key={item} onClick={() => setTab(item)}>{item}</button>)}</div>
-            {tab === "Proofs" || tab === "Notes & disputes" ? <EmptyState title={tab === "Proofs" ? "No proofs attached" : "No dispute notes"} detail="Supporting files and notes will appear here when entries are recorded." /> : !rows.length ? <EmptyState title="No ledger entries yet" detail="Transfers and receipts for this vendor will appear here." action="New exchange" href="#exchange" /> : <div className="vendor-ledger-table"><div className="vendor-ledger-head"><span>Date / reference</span><span>Entry</span><span>Debit</span><span>Credit</span><span>Running balance</span></div>{rows.map((line: any) => {
+            {tab === "Proofs" ? <div className="vendor-proofs-panel">
+              {userRole !== "CEO" && <form className="proof-upload-form" onSubmit={(event) => void uploadVendorProof(event)}>
+                <label>Ledger entry<select value={proofEntryId} onChange={(event) => setProofEntryId(event.target.value)} required>
+                  <option value="">Select an entry</option>
+                  {proofLines.map((line: any) => <option value={line.id} key={`${line.type}-${line.id}`}>{line.type.replaceAll("_", " ")} · {new Date(line.date).toLocaleDateString("en-IN")} · {rupees(line.amountPaise)} · {line.utr || line.receivedBy || line.reference || line.note || line.id}</option>)}
+                </select></label>
+                <label>Proof file (PDF, PNG, JPEG; max 10 MiB)<input type="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" onChange={(event) => setProofFile(event.target.files?.[0] ?? null)} required /></label>
+                <button className="primary-button" type="submit" disabled={proofSaving || !proofFile}>{proofSaving ? "Uploading…" : "Upload proof"}</button>
+              </form>}
+              {proofError && <p className="proof-error" role="alert">{proofError}</p>}
+              {!proofs.length ? <EmptyState title="No proofs attached" detail="Upload a PDF, PNG, or JPEG proof for a posted vendor ledger entry." /> : <div className="proof-list">{proofs.map((proof: any) => <article key={proof.id}>
+                <span className="proof-file-icon"><FileText size={17} /></span>
+                <div><strong>{proof.originalName}</strong><small>{proof.entityLabel} · {proof.entryDate ? new Date(proof.entryDate).toLocaleDateString("en-IN") : "Ledger entry"} · {rupees(proof.amountPaise ?? "0")} · {(proof.sizeBytes / 1024).toFixed(0)} KB</small></div>
+                <a className="secondary-button" href={proof.downloadUrl} target="_blank" rel="noreferrer">View</a>
+              </article>)}</div>}
+            </div> : tab === "Notes & disputes" ? <EmptyState title="No dispute notes" detail="Supporting notes will appear here when entries are recorded." /> : !rows.length ? <EmptyState title="No ledger entries yet" detail="Transfers and receipts for this vendor will appear here." action="New exchange" href="#exchange" /> : <div className="vendor-ledger-table"><div className="vendor-ledger-head"><span>Date / reference</span><span>Entry</span><span>Debit</span><span>Credit</span><span>Running balance</span></div>{rows.map((line: any) => {
               const isReversal = line.isReversal || line.state === "REVERSED";
               const isTransfer = line.type === "TRANSFER";
               const isBankEntry = line.type === "BANK_ENTRY";

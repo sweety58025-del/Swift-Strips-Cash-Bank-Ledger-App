@@ -123,6 +123,24 @@ model User {
   cashOpeningReviews   CashOpeningReview[]
   dayCloseRequests     DayCloseAdjustment[]    @relation("DayCloseAdjustmentRequester")
   dayCloseApprovals    DayCloseAdjustment[]    @relation("DayCloseAdjustmentApprover")
+  proofAttachments     ProofAttachment[]
+}
+
+model ProofAttachment {
+  id             String   @id
+  entityType     String
+  entityId       String
+  storageKey     String   @unique
+  originalName   String
+  mimeType       String
+  sizeBytes      Int
+  sha256         String
+  idempotencyKey String   @unique
+  uploadedById   String
+  createdAt      DateTime @default(now())
+  uploadedBy     User     @relation(fields: [uploadedById], references: [id], onDelete: Restrict)
+
+  @@index([entityType, entityId, createdAt])
 }
 
 model AuthRecoveryCode {

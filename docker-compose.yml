@@ -23,6 +23,9 @@ services:
       JWT_REFRESH_SECRET: local-development-refresh-secret-change-me
       COOKIE_DOMAIN: localhost
       NODE_ENV: development
+      PROOF_STORAGE_DIR: /app/private-proofs
+    volumes:
+      - proof_data:/app/private-proofs
     ports:
       - "3001:3001"
     depends_on:
@@ -38,3 +41,4 @@ services:
 
 volumes:
   postgres_data:
+  proof_data:
