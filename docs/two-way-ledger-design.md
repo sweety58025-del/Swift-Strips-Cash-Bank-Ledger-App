@@ -177,13 +177,12 @@ single reversal-per-original constraints, including normalized global UTR
 uniqueness. These constraints protect concurrent writers in addition to the
 transactional API checks.
 
-`DayClose` records the account-level count, projection balance, difference,
-counting user, approval user, and status. A separate `DayCloseAdjustment`
-records reason, signed difference, request/approval actors, and linked lot rows.
-Only Owner approval posts an adjustment. A surplus creates a new unattributed
-lot. A shortage consumes explicitly named lots; it cannot force a lot below
-zero. Close adjustments remain visible separately from ordinary receipts and
-payments.
+`DayClose` records the consolidated physical-cash count, cash-ledger balance,
+difference, reason, counting user, approval user, and status. Cash in transit
+is reported separately and is not included in the physical count. Owner
+approval locks the date; a discrepancy is recorded but never posts an
+unattributed adjustment or changes a balance. Recounting before approval is
+audited. An explicit, lot-linked adjustment workflow remains deferred.
 
 `CashOpeningReview` preserves every custody `TO_PAY` opening without turning it
 into a cash lot. Active and pending rows remain unresolved until Owner
@@ -243,18 +242,18 @@ First-release routes (phase 5/6):
 - `GET /exchange-matches` reports pending bank/cash amounts and age;
   `POST /exchange-matches` records partial or many-to-many links without
   changing either ledger balance.
+- `POST /bank-entries` posts incoming bank money as an append-only `IN` entry;
+  it affects the vendor balance and can match to cash payments.
+- `GET /day-close`, `POST /day-close/count`, and
+  `POST /day-close/:date/approve` record a consolidated cash count, require a
+  reason for a nonzero difference, and let an Owner approve and lock the date.
 
 The following target routes remain deferred:
 
-- `POST /cash-movements`, `POST /cash-movements/:id/acknowledge`,
-  `POST /cash-movements/:id/reject`, `POST /cash-movements/:id/returns`
+- `POST /day-close/:date/adjustments`
 - `GET /ledgers/:kind/:id` with date range, opening balance, pagination, CSV and
   printable output
 - `GET /trace/bank-entries/:id`, `GET /trace/cash-movements/:id`
-- `POST /entries/:id/reverse`, `GET /approvals/reversals`,
-  `POST /reversals/:id/approve`, `POST /reversals/:id/reject`
-- `GET /day-close`, `POST /day-close/count`, `POST /day-close/:id/approve`,
-  `POST /day-close/:id/adjustments`, and reconciliation/export endpoints.
 
 First-release screens:
 
@@ -264,6 +263,8 @@ First-release screens:
   display its UTR; otherwise the row says `UTR not linked` or `unattributed`.
 - Owner Approvals: approve or reject a requested reversal with an explicit
   rejection reason. Only Owner or CEO can decide requests.
+- Day Close: record the consolidated physical cash count and difference;
+  Owner approval locks the selected date without silently adjusting cash.
 
 Deferred screens:
 
@@ -274,17 +275,16 @@ Deferred screens:
 - Vendor, company bank, party/expense, and consolidated ledgers with opening
   balances, running totals, filters, CSV/Excel export, print, and mobile layouts.
 - Trace timeline from UTR/receipt through every lot movement to use/return.
-- Day close and reconciliation views.
-- Company bank, party/expense, day-close and report views remain unimplemented.
+- Company bank, party/expense and report views remain unimplemented.
 
 The existing design system and both themes remain. New pages are not implemented
 as placeholders after their phase is approved.
 
 ### Deferred gap assignments
 
-- **Phase 7 — Reconciliation and Evidence:** G12 day-close count, difference,
-  Owner approval and lock; G13 proof attachment and viewing. Phase 4 may add
-  their storage tables, but it does not add their API routes or UI.
+- **Phase 7 — Reconciliation and Evidence:** G12 consolidated day-close count,
+  difference, Owner approval and date lock are implemented. G13 proof
+  attachment and viewing remain deferred.
 - G2 partial/many-to-many vendor bank/cash matching and pending-age reporting
   are implemented through explicit `BankEntry` and `ExchangeMatch` records.
   Incoming bank entries can be posted and matched to cash payments; outgoing
@@ -297,9 +297,8 @@ as placeholders after their phase is approved.
   the Home/Office statement reads the lot ledger. The dashboard and other
   ledgers are not switched in this release. Affected account and Cash Pool
   reconciliation must pass inside each write transaction.
-- G1 source-lot movement, G2 matching, and G5 payment-linked partial returns
-  are implemented. G3, G4, G12, and G13 remain deferred; G12 and G13 are
-  assigned to Phase 7 — Reconciliation and Evidence.
+- G1 source-lot movement, G2 matching, G5 payment-linked partial returns, and
+  G12 day close are implemented. G3, G4, and G13 remain deferred.
 
 ## 5. Existing `TO_PAY` cash openings
 
@@ -399,8 +398,8 @@ restore, migration, and deployment.
 - Phase 4: lot schema/backfill; legacy remains the general balance source.
 - Phase 5/6 first release: Home and Office dual writes, source-lot statements,
   returns, in-transit decisions, and Owner reversal decisions. G1 and G5 are
-  tested; G2/G3/G4/G12/G13 are retained as expected failures with deferral
-  reasons.
+  tested. G2 and G12 are implemented; G3, G4, and G13 remain expected failures
+  with deferral reasons.
 - Later work: remaining API/screens and full ledger cutover; then a restored
   production-copy rehearsal and staging trial. Neither is authorized here.
 

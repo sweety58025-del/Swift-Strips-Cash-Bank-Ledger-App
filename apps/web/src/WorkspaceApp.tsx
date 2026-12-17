@@ -1886,6 +1886,118 @@ function PendingFeaturePage({ title, eyebrow, detail }: { title: string; eyebrow
   return <main className="workspace-main"><header className="page-heading"><div><p className="eyebrow">{eyebrow}</p><h1>{title}</h1><p>{detail}</p></div></header><section className="panel feature-pending"><span className="feature-pending-icon"><FileClock size={20} /></span><h2>This view is not connected yet</h2><p>No sample or placeholder records are shown. The API endpoint for this view still needs to be implemented.</p><a className="secondary-button" href="#dashboard">Return to dashboard</a></section></main>;
 }
 
+type DayCloseSummary = {
+  date: string;
+  status: "OPEN" | "COUNTED" | "APPROVED";
+  countedPaise: string | null;
+  systemPaise: string;
+  currentSystemPaise: string;
+  differencePaise: string | null;
+  inTransitPaise: string;
+  reason: string | null;
+};
+
+function DayClosePage({ userRole }: { userRole?: UserRole }) {
+  const [date, setDate] = useState(indiaDateInputValue(new Date()));
+  const [countedAmount, setCountedAmount] = useState("");
+  const [reason, setReason] = useState("");
+  const [data, setData] = useState<DayCloseSummary>();
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const [reloadToken, setReloadToken] = useState(0);
+
+  const load = useCallback(async () => {
+    try {
+      setLoading(true);
+      setError("");
+      const current = await api(`/api/day-close?date=${encodeURIComponent(date)}`);
+      setData(current);
+      if (current.countedPaise !== null) setCountedAmount((Number(current.countedPaise) / 100).toFixed(2));
+      setReason(current.reason ?? "");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to load day close");
+    } finally {
+      setLoading(false);
+    }
+  }, [date]);
+
+  useEffect(() => { void load(); }, [load, reloadToken]);
+
+  async function recordCount(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    try {
+      const countedPaise = amountToPaise(countedAmount);
+      const difference = BigInt(countedPaise) - BigInt(data?.currentSystemPaise ?? "0");
+      if (difference !== 0n && reason.trim().length < 10) {
+        setError("Enter at least 10 characters explaining the cash difference.");
+        return;
+      }
+      setError("");
+      setMessage("");
+      await api("/api/day-close/count", {
+        method: "POST",
+        body: JSON.stringify({
+          date,
+          countedPaise,
+          reason: reason.trim() || undefined,
+          idempotencyKey: crypto.randomUUID(),
+        }),
+      });
+      setMessage("Cash count recorded. An Owner must approve the close.");
+      setReloadToken((current) => current + 1);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to record cash count");
+    }
+  }
+
+  async function approveClose() {
+    if (!window.confirm(`Approve and lock cash entries for ${date}?`)) return;
+    try {
+      setError("");
+      setMessage("");
+      await api(`/api/day-close/${encodeURIComponent(date)}/approve`, { method: "POST", body: "{}" });
+      setMessage("Day close approved. Money entries for this date are locked.");
+      setReloadToken((current) => current + 1);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to approve day close");
+    }
+  }
+
+  const canCount = userRole === "OWNER" || userRole === "ACCOUNTS";
+  const ledgerChangedSinceCount = data?.status === "COUNTED" && data.systemPaise !== data.currentSystemPaise;
+  return (
+    <main className="workspace-main">
+      <header className="page-heading"><div><p className="eyebrow">Control · Reconciliation</p><h1>Day close</h1><p>Count cash across the cash pool and custody ledgers. A difference is recorded for review; it does not adjust balances.</p></div></header>
+      {error && <div className="inline-error" role="alert">{error}</div>}
+      {message && <div className="inline-success" role="status">{message}</div>}
+      <section className="panel opening-balance-card">
+        <div>
+          <label className="day-close-date">Business date<input type="date" value={date} max={indiaDateInputValue(new Date())} onChange={(event) => { setData(undefined); setCountedAmount(""); setReason(""); setDate(event.target.value); }} /></label>
+          <p className="eyebrow">Status</p>
+          <strong>{loading ? "Loading…" : data?.status ?? "Unavailable"}</strong>
+          {data?.status === "APPROVED" && <small>Approved and date-locked</small>}
+          {ledgerChangedSinceCount && <small>Cash ledger changed after the count; recount before approval.</small>}
+        </div>
+        <dl className="day-close-totals">
+          <div><dt>System cash</dt><dd>{data ? rupees(data.systemPaise) : "—"}</dd></div>
+          <div><dt>Current cash ledger</dt><dd>{data ? rupees(data.currentSystemPaise) : "—"}</dd></div>
+          <div><dt>Counted cash</dt><dd>{data?.countedPaise === null || !data ? "—" : rupees(data.countedPaise)}</dd></div>
+          <div><dt>Difference</dt><dd>{data?.differencePaise === null || !data ? "—" : rupees(data.differencePaise)}</dd></div>
+          <div><dt>Cash in transit (not included in count)</dt><dd>{data ? rupees(data.inTransitPaise) : "—"}</dd></div>
+        </dl>
+        {canCount && data && data.status !== "APPROVED" && <form className="day-close-count-form" onSubmit={(event) => void recordCount(event)}>
+          <label>Physical cash count (₹)<input aria-label="Physical cash count in rupees" inputMode="decimal" value={countedAmount} onChange={(event) => setCountedAmount(event.target.value)} placeholder="0.00" required /></label>
+          <label>Reason for difference<textarea aria-label="Reason for cash difference" value={reason} onChange={(event) => setReason(event.target.value)} maxLength={500} placeholder="Required when counted and system cash differ" /></label>
+          <button className="primary-button" type="submit" disabled={loading}>{data.status === "COUNTED" ? "Record recount" : "Record cash count"}</button>
+        </form>}
+        {userRole === "OWNER" && data?.status === "COUNTED" && <button className="primary-button" type="button" disabled={loading || ledgerChangedSinceCount} onClick={() => void approveClose()}>Approve and lock date</button>}
+        {data?.reason && <p className="rail-footnote">Count reason: {data.reason}</p>}
+      </section>
+    </main>
+  );
+}
+
 type ReversalApproval = {
   id: string;
   entityType: string;
@@ -2298,7 +2410,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   else if (route === "exchanges") content = <ExchangesPage dateFilter={dateFilter} onDateFilterChange={setDateFilter} />;
   else if (route === "matching") content = <ExchangeMatchingPage userRole={user?.role} />;
   else if (route === "approvals") content = <ReversalApprovals userRole={user?.role} />;
-  else if (route === "day-close") content = <PendingFeaturePage title="Day close" eyebrow="Control" detail="Reconcile physical cash counts and close the day." />;
+  else if (route === "day-close") content = <DayClosePage userRole={user?.role} />;
   else if (route === "reports") content = <PendingFeaturePage title="Reports" eyebrow="Control" detail="Generate vendor statements and reconciliation reports." />;
   else if (route === "audit") content = <AuditLogPage />;
   else if (route === "users") content = <UserManagement currentUserId={user?.id ?? ""} />;

@@ -198,6 +198,7 @@ function normalizeUtr(utr: string) {
 }
 
 async function assertDayOpen(client: pg.PoolClient, date: string) {
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`day-close:${date}`]);
   const result = await client.query(
     `SELECT 1 FROM "DayClose" WHERE ("date" AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date=$1::date AND "status"='APPROVED' LIMIT 1`,
     [date],
@@ -1335,6 +1336,188 @@ app.get("/vendors", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) =>
 app.get("/bank-accounts", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_req, res) => {
   const result = await pool.query(`SELECT "id","name","bankName",RIGHT("accountNo",4) AS "accountNoLast4" FROM "BankAccount" WHERE "active"=true ORDER BY "name"`);
   res.json({ items: result.rows });
+});
+
+async function cashPositionOnDate(poolOrClient: pg.Pool | pg.PoolClient, date: string) {
+  const [balance, inTransit] = await Promise.all([
+    poolOrClient.query(`
+      SELECT COALESCE(SUM(CASE WHEN allocation."side"='IN' THEN allocation."amountPaise" ELSE -allocation."amountPaise" END),0) AS balance
+      FROM "MovementLot" allocation
+      JOIN "CashMovement" movement ON movement."id"=allocation."movementId"
+      JOIN "CashLedgerAccount" account ON account."id"=allocation."accountId"
+      WHERE account."kind" IN ('POOL','CUSTODY') AND movement."effectiveDate"<=$1::date
+    `, [date]),
+    poolOrClient.query(`
+      SELECT COALESCE(SUM(movement."amountPaise"),0) AS amount
+      FROM "CashMovement" movement
+      JOIN LATERAL (
+        SELECT event."state" FROM "CashMovementEvent" event
+        WHERE event."movementId"=movement."id"
+        ORDER BY event."createdAt" DESC,event."id" DESC LIMIT 1
+      ) state ON state."state"='IN_TRANSIT'
+      WHERE movement."effectiveDate"<=$1::date
+    `, [date]),
+  ]);
+  return {
+    systemPaise: BigInt(balance.rows[0].balance).toString(),
+    inTransitPaise: BigInt(inTransit.rows[0].amount).toString(),
+  };
+}
+
+app.get("/day-close", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
+  const date = req.query.date === undefined ? businessDateNow() : req.query.date;
+  if (!isValidDateInput(date)) return res.status(400).json({ error: "Provide a valid business date." });
+  const [dayClose, position] = await Promise.all([
+    pool.query(`
+      SELECT "id","status","countedPaise","systemPaise","differencePaise","countReason",
+        "countedById","approvedById","countedAt","approvedAt","countIdempotencyKey"
+      FROM "DayClose" WHERE "date"::date=$1::date
+    `, [date]),
+    cashPositionOnDate(pool, date),
+  ]);
+  const row = dayClose.rows[0];
+  res.json({
+    date,
+    status: row?.status ?? "OPEN",
+    countedPaise: row?.countedPaise == null ? null : BigInt(row.countedPaise).toString(),
+    systemPaise: row?.systemPaise == null ? position.systemPaise : BigInt(row.systemPaise).toString(),
+    currentSystemPaise: position.systemPaise,
+    differencePaise: row?.differencePaise == null ? null : BigInt(row.differencePaise).toString(),
+    inTransitPaise: position.inTransitPaise,
+    reason: row?.countReason ?? null,
+    countedAt: row?.countedAt ?? null,
+    approvedAt: row?.approvedAt ?? null,
+  });
+});
+
+app.post("/day-close/count", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
+  const parsed = z.object({
+    date: z.string().refine(isValidDateInput, "Invalid business date"),
+    countedPaise: z.number().int().nonnegative().safe(),
+    reason: z.string().trim().max(500).optional(),
+    idempotencyKey: z.string().uuid(),
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  if (parsed.data.date > businessDateNow()) return res.status(400).json({ error: "Day close cannot be future dated." });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`day-close:${parsed.data.date}`]);
+    const position = await cashPositionOnDate(client, parsed.data.date);
+    const systemPaise = BigInt(position.systemPaise);
+    const countedPaise = BigInt(parsed.data.countedPaise);
+    const differencePaise = countedPaise - systemPaise;
+    if (differencePaise !== 0n && (parsed.data.reason?.trim().length ?? 0) < 10) {
+      throw new Error("Explain any cash difference in at least 10 characters.");
+    }
+    const existing = await client.query(
+      `SELECT * FROM "DayClose" WHERE "date"::date=$1::date FOR UPDATE`,
+      [parsed.data.date],
+    );
+    if (existing.rowCount && existing.rows[0].status === "APPROVED") {
+      throw new MoneyConflictError("This date is already approved and locked");
+    }
+    const before = existing.rows[0] ?? null;
+    if (before?.countIdempotencyKey === parsed.data.idempotencyKey) {
+      if (BigInt(before.countedPaise) !== countedPaise || before.countReason !== (parsed.data.reason?.trim() || null)) {
+        throw new MoneyConflictError("Idempotency key was already used for a different cash count");
+      }
+      await client.query("COMMIT");
+      return res.status(200).json({ id: before.id, status: before.status, idempotent: true });
+    }
+    const dayCloseId = before?.id ?? `day-close-${randomUUID()}`;
+    if (before) {
+      await client.query(`
+        UPDATE "DayClose" SET "status"='COUNTED',"countedPaise"=$2,"systemPaise"=$3,
+          "differencePaise"=$4,"countReason"=$5,"countIdempotencyKey"=$6,
+          "countedById"=$7,"countedAt"=CURRENT_TIMESTAMP,"updatedAt"=CURRENT_TIMESTAMP
+        WHERE "id"=$1
+      `, [
+        dayCloseId, countedPaise.toString(), systemPaise.toString(), differencePaise.toString(),
+        parsed.data.reason?.trim() || null, parsed.data.idempotencyKey, req.user?.id,
+      ]);
+    } else {
+      await client.query(`
+        INSERT INTO "DayClose" (
+          "id","date","status","countedPaise","systemPaise","differencePaise","countReason",
+          "countIdempotencyKey","countedById","countedAt","createdAt","updatedAt"
+        ) VALUES ($1,$2::date,'COUNTED',$3,$4,$5,$6,$7,$8,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+      `, [
+        dayCloseId, parsed.data.date, countedPaise.toString(), systemPaise.toString(),
+        differencePaise.toString(), parsed.data.reason?.trim() || null,
+        parsed.data.idempotencyKey, req.user?.id,
+      ]);
+    }
+    await audit(req.user?.id, "COUNT_DAY_CLOSE", "DayClose", dayCloseId, before, {
+      date: parsed.data.date,
+      status: "COUNTED",
+      countedPaise: countedPaise.toString(),
+      systemPaise: systemPaise.toString(),
+      differencePaise: differencePaise.toString(),
+      reason: parsed.data.reason?.trim() || null,
+    }, req.ip, client);
+    await client.query("COMMIT");
+    return res.status(before ? 200 : 201).json({
+      id: dayCloseId,
+      status: "COUNTED",
+      countedPaise: countedPaise.toString(),
+      systemPaise: systemPaise.toString(),
+      differencePaise: differencePaise.toString(),
+    });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    if (isMoneyConflict(error) || (error as { code?: string }).code === "23505") {
+      return res.status(409).json({ error: error instanceof Error ? error.message : "Day close conflicts with an existing record" });
+    }
+    return res.status(400).json({ error: error instanceof Error ? error.message : "Unable to record cash count" });
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/day-close/:date/approve", requireRole("OWNER"), async (req, res) => {
+  const date = Array.isArray(req.params.date) ? req.params.date[0] : req.params.date;
+  if (!isValidDateInput(date)) return res.status(400).json({ error: "Provide a valid business date." });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`day-close:${date}`]);
+    const result = await client.query(
+      `SELECT * FROM "DayClose" WHERE "date"::date=$1::date FOR UPDATE`,
+      [date],
+    );
+    if (!result.rowCount || result.rows[0].status !== "COUNTED") {
+      throw new MoneyConflictError("A counted day close is required before approval");
+    }
+    const row = result.rows[0];
+    const position = await cashPositionOnDate(client, date);
+    if (BigInt(position.systemPaise) !== BigInt(row.systemPaise)) {
+      throw new MoneyConflictError("Cash ledger changed after the count; record a fresh count before approval");
+    }
+    if (BigInt(row.differencePaise) !== 0n && (row.countReason?.trim().length ?? 0) < 10) {
+      throw new MoneyConflictError("A reason is required before approving a cash difference");
+    }
+    await client.query(`
+      UPDATE "DayClose" SET "status"='APPROVED',"approvedById"=$2,
+        "approvedAt"=CURRENT_TIMESTAMP,"updatedAt"=CURRENT_TIMESTAMP
+      WHERE "id"=$1
+    `, [row.id, req.user?.id]);
+    await audit(req.user?.id, "APPROVE_DAY_CLOSE", "DayClose", row.id, {
+      status: "COUNTED",
+      countedPaise: BigInt(row.countedPaise).toString(),
+      systemPaise: BigInt(row.systemPaise).toString(),
+      differencePaise: BigInt(row.differencePaise).toString(),
+    }, { status: "APPROVED", date }, req.ip, client);
+    await client.query("COMMIT");
+    return res.json({ id: row.id, status: "APPROVED", date });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    return res.status(isMoneyConflict(error) ? 409 : 400).json({
+      error: error instanceof Error ? error.message : "Unable to approve day close",
+    });
+  } finally {
+    client.release();
+  }
 });
 
 app.post("/vendors", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {

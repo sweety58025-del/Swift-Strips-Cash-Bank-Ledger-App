@@ -664,8 +664,12 @@ model DayClose {
   countedPaise    BigInt?
   systemPaise     BigInt?
   differencePaise BigInt?
+  countReason     String?
+  countIdempotencyKey String?       @unique
   countedById     String?
   approvedById    String?
+  countedAt       DateTime?
+  approvedAt      DateTime?
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
   adjustments     DayCloseAdjustment[]

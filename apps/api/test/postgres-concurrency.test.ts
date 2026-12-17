@@ -407,6 +407,62 @@ describe("concurrent money writes on PostgreSQL", () => {
     retainAppendOnlyFixture({ vendorId, custodyId });
   });
 
+  it("counts, approves, and date-locks a cash close", async () => {
+    const date = shiftedDate(kolkataDate(), -200);
+    const preview = await request(app).get(`/day-close?date=${date}`).set("x-test-role", "OWNER");
+    expect(preview.status, JSON.stringify(preview.body)).toBe(200);
+    expect(preview.body.systemPaise).toBe("0");
+    const countKey = randomUUID();
+    const countBody = {
+      date,
+      countedPaise: 0,
+      idempotencyKey: countKey,
+    };
+    const counted = await request(app).post("/day-close/count").set("x-test-role", "ACCOUNTS").send(countBody);
+    expect(counted.status, JSON.stringify(counted.body)).toBe(201);
+    expect(counted.body).toMatchObject({ status: "COUNTED", differencePaise: "0" });
+    const replay = await request(app).post("/day-close/count").set("x-test-role", "OWNER").send(countBody);
+    expect(replay.status).toBe(200);
+    expect(replay.body.id).toBe(counted.body.id);
+    const forbiddenApproval = await request(app).post(`/day-close/${date}/approve`).set("x-test-role", "CEO").send({});
+    expect(forbiddenApproval.status).toBe(403);
+    const approved = await request(app).post(`/day-close/${date}/approve`).set("x-test-role", "OWNER").send({});
+    expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+    const vendorId = `day-close-vendor-${randomUUID()}`;
+    await createVendor(vendorId);
+    const lockedTransfer = await request(app).post("/transfers").set("x-test-role", "OWNER").send({
+      vendorId,
+      date,
+      amountPaise: 1000,
+      utr: `UTR-LOCK-${randomUUID()}`,
+      purpose: "Must not post on a closed day",
+      idempotencyKey: randomUUID(),
+    });
+    expect(lockedTransfer.status).toBe(409);
+    const finalClose = await request(app).get(`/day-close?date=${date}`).set("x-test-role", "OWNER");
+    expect(finalClose.body).toMatchObject({ status: "APPROVED", differencePaise: "0" });
+
+    const differenceDate = shiftedDate(date, 1);
+    const differenceKey = randomUUID();
+    const missingReason = await request(app).post("/day-close/count").set("x-test-role", "ACCOUNTS").send({
+      date: differenceDate,
+      countedPaise: 100,
+      idempotencyKey: differenceKey,
+    });
+    expect(missingReason.status).toBe(400);
+    const reasonedCount = await request(app).post("/day-close/count").set("x-test-role", "ACCOUNTS").send({
+      date: differenceDate,
+      countedPaise: 100,
+      reason: "Physical cash exceeded recorded cash",
+      idempotencyKey: differenceKey,
+    });
+    expect(reasonedCount.status, JSON.stringify(reasonedCount.body)).toBe(201);
+    expect(reasonedCount.body.differencePaise).toBe("100");
+    const approvedDifference = await request(app).post(`/day-close/${differenceDate}/approve`)
+      .set("x-test-role", "OWNER").send({});
+    expect(approvedDifference.status).toBe(200);
+  });
+
   it("keeps a transfer unspendable in transit and rejection restores the same lot", async () => {
     const fromCustodyId = `transit-from-${randomUUID()}`;
     const toCustodyId = `transit-to-${randomUUID()}`;

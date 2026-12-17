@@ -106,6 +106,10 @@ export function registerLedgerWorkflowRoutes(
         `SELECT pg_advisory_xact_lock(hashtext($1))`,
         [`bank-entry-utr:${input.utr.toUpperCase().replace(/\s+/g, "")}`],
       );
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext($1))`,
+        [`day-close:${input.date}`],
+      );
       const closed = await client.query(
         `SELECT 1 FROM "DayClose" WHERE "date"=$1::date AND "status"='APPROVED' LIMIT 1`,
         [input.date],
@@ -273,6 +277,7 @@ export function registerLedgerWorkflowRoutes(
       for (const lockKey of [`match:bank:${input.bankEntryId}`, `match:${cashKey}`].sort()) {
         await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [lockKey]);
       }
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`day-close:${date}`]);
       const closed = await client.query(
         `SELECT 1 FROM "DayClose" WHERE "date"=$1::date AND "status"='APPROVED' LIMIT 1`,
         [date],

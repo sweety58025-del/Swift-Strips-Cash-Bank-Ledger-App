@@ -392,9 +392,16 @@ describe("two-way ledger gap reproductions", () => {
       expect(response.status).toBe(202);
   });
 
-  it.fails("G12 (deferred: day-close workflow in the first release): exposes day-close count, difference, approval and lock operations", async () => {
+  it("G12: exposes day-close count, difference, approval and lock state", async () => {
     const response = await request(app).get("/day-close?date=2026-12-10").set("x-test-role", "OWNER");
     expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      date: "2026-12-10",
+      status: expect.any(String),
+      systemPaise: expect.any(String),
+      currentSystemPaise: expect.any(String),
+      inTransitPaise: expect.any(String),
+    });
   });
 
   it.fails("G13 (deferred: proof attachments in the first release): persists submitted proof references on a bank transfer", async () => {
