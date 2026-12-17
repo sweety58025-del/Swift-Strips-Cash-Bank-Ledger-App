@@ -359,6 +359,7 @@ async function postCashMovement(
     fromAccountId?: string | null;
     toAccountId?: string | null;
     vendorId?: string | null;
+    partyId?: string | null;
     sourceType?: string | null;
     sourceId?: string | null;
     amountPaise: bigint;
@@ -387,16 +388,16 @@ async function postCashMovement(
   await client.query(`
     INSERT INTO "CashMovement" (
       "id","type","effectiveDate","fromAccountId","toAccountId","vendorId","sourceType","sourceId",
-      "amountPaise","vendorDeltaPaise","purpose","counterpartySnapshot","userId","idempotencyKey",
+      "amountPaise","vendorDeltaPaise","purpose","counterpartySnapshot","partyId","userId","idempotencyKey",
       "reversesId","createdAt"
-    ) VALUES ($1,$2,$3::date,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,CURRENT_TIMESTAMP)
+    ) VALUES ($1,$2,$3::date,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,CURRENT_TIMESTAMP)
   `, [
     movement.id, movement.type, movement.effectiveDate, movement.fromAccountId ?? null,
     movement.toAccountId ?? null, movement.vendorId ?? null, movement.sourceType ?? null,
     movement.sourceId ?? null, movement.amountPaise.toString(),
     (movement.vendorDeltaPaise ?? 0n).toString(), movement.purpose ?? null,
-    movement.counterpartySnapshot ?? null, movement.userId ?? null, movement.idempotencyKey,
-    movement.reversesId ?? null,
+    movement.counterpartySnapshot ?? null, movement.partyId ?? null, movement.userId ?? null,
+    movement.idempotencyKey, movement.reversesId ?? null,
   ]);
   for (const allocation of out) {
     if (!movement.fromAccountId) throw new Error("Cash movement has source lots without a source account");
@@ -531,6 +532,7 @@ async function reverseCashMovement(
     fromAccountId,
     toAccountId,
     vendorId: original.vendorId,
+    partyId: original.partyId,
     sourceType: "REVERSAL",
     sourceId: reversalId,
     amountPaise: BigInt(original.amountPaise),
@@ -1336,6 +1338,171 @@ app.get("/vendors", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) =>
 app.get("/bank-accounts", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_req, res) => {
   const result = await pool.query(`SELECT "id","name","bankName",RIGHT("accountNo",4) AS "accountNoLast4" FROM "BankAccount" WHERE "active"=true ORDER BY "name"`);
   res.json({ items: result.rows });
+});
+
+app.post("/bank-accounts", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
+  const parsed = z.object({
+    name: z.string().trim().min(1).max(80),
+    bankName: z.string().trim().min(1).max(100),
+    accountNo: z.string().trim().regex(/^[0-9 -]{4,34}$/),
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  const accountNo = parsed.data.accountNo.replace(/[\s-]/g, "");
+  const id = `company-bank-${randomUUID()}`;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`
+      INSERT INTO "BankAccount" ("id","name","bankName","accountNo","active","createdAt","updatedAt")
+      VALUES ($1,$2,$3,$4,true,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+    `, [id, parsed.data.name, parsed.data.bankName, accountNo]);
+    await audit(req.user?.id, "CREATE_BANK_ACCOUNT", "BankAccount", id, null, {
+      name: parsed.data.name,
+      bankName: parsed.data.bankName,
+      accountNoLast4: accountNo.slice(-4),
+    }, req.ip, client);
+    await client.query("COMMIT");
+    return res.status(201).json({ id, name: parsed.data.name, bankName: parsed.data.bankName, accountNoLast4: accountNo.slice(-4) });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    if ((error as { code?: string }).code === "23505") return res.status(409).json({ error: "This company bank account is already registered" });
+    console.error("Unable to create company bank account", error);
+    return res.status(500).json({ error: "Unable to create company bank account" });
+  } finally {
+    client.release();
+  }
+});
+
+app.get("/bank-accounts/:id/ledger", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
+  const from = req.query.from;
+  const to = req.query.to;
+  if ((from !== undefined && !isValidDateInput(from)) || (to !== undefined && !isValidDateInput(to))
+    || (typeof from === "string" && typeof to === "string" && from > to)) {
+    return res.status(400).json({ error: "Provide a valid date range." });
+  }
+  const account = await pool.query(`
+    SELECT "id","name","bankName",RIGHT("accountNo",4) AS "accountNoLast4","active"
+    FROM "BankAccount" WHERE "id"=$1
+  `, [req.params.id]);
+  if (!account.rowCount) return res.status(404).json({ error: "Company bank account not found" });
+  const entries = await pool.query(`
+    SELECT entry."id",entry."date"::text AS "date",entry."direction",entry."amountPaise"::text,
+      entry."utr",entry."purpose",entry."state",entry."reversesId",entry."legacyBankTransferId",
+      entry."createdAt",vendor."displayName" AS "vendorName",
+      reversal."state" AS "reversalState"
+    FROM "BankEntry" entry
+    LEFT JOIN "Vendor" vendor ON vendor."id"=entry."vendorId"
+    LEFT JOIN LATERAL (
+      SELECT decision."state" FROM "Reversal" decision
+      WHERE decision."entityType"=CASE WHEN entry."legacyBankTransferId" IS NULL THEN 'BankEntry' ELSE 'BankTransfer' END
+        AND decision."entityId"=COALESCE(entry."legacyBankTransferId",entry."id")
+      ORDER BY decision."createdAt" DESC,decision."id" DESC LIMIT 1
+    ) reversal ON true
+    WHERE entry."bankAccountId"=$1
+    ORDER BY entry."date",entry."createdAt",entry."id"
+  `, [req.params.id]);
+  let running = 0n;
+  let opening = 0n;
+  const lines = [];
+  for (const entry of entries.rows) {
+    const date = String(entry.date).slice(0, 10);
+    const amount = BigInt(entry.amountPaise);
+    running += entry.direction === "IN" ? amount : -amount;
+    if (from && date < from) opening = running;
+    if ((from && date < from) || (to && date > to)) continue;
+    lines.push({
+      ...entry,
+      amountPaise: amount.toString(),
+      isReversal: Boolean(entry.reversesId),
+      reversalEntity: entry.legacyBankTransferId ? "BankTransfer" : "BankEntry",
+      reversalEntityId: entry.legacyBankTransferId ?? entry.id,
+      runningPaise: running.toString(),
+    });
+  }
+  const closing = to ? lines.at(-1)?.runningPaise ?? opening.toString() : running.toString();
+  res.json({
+    account: account.rows[0],
+    balanceType: "RECORDED_TRANSACTIONS",
+    openingPaise: opening.toString(),
+    closingPaise: closing,
+    currentPaise: running.toString(),
+    items: lines,
+  });
+});
+
+app.get("/parties", requireRole("OWNER", "CEO", "ACCOUNTS"), async (_req, res) => {
+  const result = await pool.query(`
+    SELECT party."id",party."name",party."kind",party."active",party."createdAt",
+      COUNT(movement."id")::int AS "entryCount",
+      COALESCE(SUM(CASE WHEN movement."reversesId" IS NULL THEN movement."amountPaise" ELSE -movement."amountPaise" END),0)::text AS "netPaidPaise"
+    FROM "Party" party
+    LEFT JOIN "CashMovement" movement ON movement."partyId"=party."id"
+    GROUP BY party."id"
+    ORDER BY party."kind",party."name",party."id"
+  `);
+  res.json({ items: result.rows });
+});
+
+app.post("/parties", requireRole("OWNER", "ACCOUNTS"), async (req, res) => {
+  const parsed = z.object({
+    name: z.string().trim().min(1).max(120),
+    kind: z.enum(["PERSON", "PLACE", "EXPENSE_HEAD"]),
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
+  const normalizedName = parsed.data.name.replace(/\s+/g, " ").toLocaleLowerCase("en");
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`party:${parsed.data.kind}:${normalizedName}`]);
+    const existing = await client.query(`
+      SELECT "id" FROM "Party"
+      WHERE "kind"=$1 AND lower(regexp_replace(btrim("name"), '[[:space:]]+', ' ', 'g'))=$2
+      LIMIT 1 FOR SHARE
+    `, [parsed.data.kind, normalizedName]);
+    if (existing.rowCount) throw new MoneyConflictError("A party with this name and type already exists");
+    const id = `party-${randomUUID()}`;
+    await client.query(`
+      INSERT INTO "Party" ("id","name","kind","active","createdAt","updatedAt")
+      VALUES ($1,$2,$3,true,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+    `, [id, parsed.data.name.replace(/\s+/g, " "), parsed.data.kind]);
+    await audit(req.user?.id, "CREATE_PARTY", "Party", id, null, parsed.data, req.ip, client);
+    await client.query("COMMIT");
+    return res.status(201).json({ id, ...parsed.data });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    if (isMoneyConflict(error)) return res.status(409).json({ error: error.message });
+    if ((error as { code?: string }).code === "23505") return res.status(409).json({ error: "A party with this name and type already exists" });
+    console.error("Unable to create party", error);
+    return res.status(500).json({ error: "Unable to create party" });
+  } finally {
+    client.release();
+  }
+});
+
+app.get("/parties/:id/ledger", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req, res) => {
+  const party = await pool.query(`SELECT "id","name","kind","active" FROM "Party" WHERE "id"=$1`, [req.params.id]);
+  if (!party.rowCount) return res.status(404).json({ error: "Party not found" });
+  const entries = await pool.query(`
+    SELECT movement."id",movement."effectiveDate"::text AS "date",movement."type",
+      movement."amountPaise"::text,movement."purpose",movement."counterpartySnapshot",
+      movement."reversesId",movement."createdAt",actor."name" AS "recordedBy"
+    FROM "CashMovement" movement
+    LEFT JOIN "User" actor ON actor."id"=movement."userId"
+    WHERE movement."partyId"=$1
+    ORDER BY movement."effectiveDate",movement."sequence",movement."id"
+  `, [req.params.id]);
+  let running = 0n;
+  const lines = entries.rows.map((entry) => {
+    const amount = BigInt(entry.amountPaise);
+    running += entry.reversesId ? -amount : amount;
+    return { ...entry, amountPaise: amount.toString(), runningPaise: running.toString() };
+  });
+  res.json({
+    party: party.rows[0],
+    balanceMeaning: "NET_CASH_PAID",
+    netPaidPaise: running.toString(),
+    items: lines,
+  });
 });
 
 async function cashPositionOnDate(poolOrClient: pg.Pool | pg.PoolClient, date: string) {
@@ -3534,17 +3701,20 @@ app.post("/custody/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res
     fromCustodyId: z.string(),
     toCustodyId: z.string().optional(),
     externalDestination: z.string().trim().min(1).max(120).optional(),
+    partyId: z.string().min(1).optional(),
     amountPaise: z.number().int().positive(),
     date: z.string().refine(isValidDateInput),
     purpose: z.string().trim().min(1).max(120).optional(),
     note: z.string().trim().max(500).optional(),
     idempotencyKey: z.string().uuid(),
   }).superRefine((movement, context) => {
-    if (movement.toCustodyId && movement.externalDestination) {
-      context.addIssue({ code: "custom", message: "Choose a cash ledger or an external destination, not both", path: ["toCustodyId"] });
-    } else if (!movement.toCustodyId && !movement.externalDestination) {
-      context.addIssue({ code: "custom", message: "Select a destination", path: ["toCustodyId"] });
-    } else if (movement.externalDestination && !movement.purpose) {
+    if (movement.toCustodyId && (movement.externalDestination || movement.partyId)) {
+      context.addIssue({ code: "custom", message: "Choose a cash ledger or an external party, not both", path: ["toCustodyId"] });
+    } else if (movement.externalDestination && movement.partyId) {
+      context.addIssue({ code: "custom", message: "Choose a party or free-text destination, not both", path: ["partyId"] });
+    } else if (!movement.toCustodyId && !movement.externalDestination && !movement.partyId) {
+      context.addIssue({ code: "custom", message: "Select a destination or party", path: ["toCustodyId"] });
+    } else if ((movement.externalDestination || movement.partyId) && !movement.purpose) {
       context.addIssue({ code: "custom", message: "A purpose is required for cash paid outside custody", path: ["purpose"] });
     }
   }).safeParse(req.body);
@@ -3572,6 +3742,10 @@ app.post("/custody/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res
     const destinationAccount = parsed.data.toCustodyId
       ? custodyAccounts.rows.find((account) => account.id === parsed.data.toCustodyId)
       : undefined;
+    const party = parsed.data.partyId
+      ? await client.query(`SELECT "id","name" FROM "Party" WHERE "id"=$1 AND "active"=true FOR SHARE`, [parsed.data.partyId])
+      : undefined;
+    if (parsed.data.partyId && !party?.rowCount) throw new Error("Party not found or inactive");
     await assertDayOpen(client, parsed.data.date);
     const source = await assertCustodyBalanceAfterOutflow(
       client,
@@ -3589,7 +3763,7 @@ app.post("/custody/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res
     `, [
       `entry-${randomUUID()}`, parsed.data.fromCustodyId, parsed.data.amountPaise.toString(),
       isCustodyTransfer ? "custody-transfer" : "cash-disbursement", linkedRecord,
-      destinationAccount?.name ?? parsed.data.externalDestination, purpose,
+      destinationAccount?.name ?? party?.rows[0]?.name ?? parsed.data.externalDestination, purpose,
       parsed.data.note ?? null, parsed.data.date,
     ]);
     if (destinationAccount && sourceAccount && !isHomeOfficeTransit) {
@@ -3620,9 +3794,10 @@ app.post("/custody/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res
       toAccountId: targetLedgerId,
       sourceType: "CUSTODY_MOVEMENT",
       sourceId: linkedRecord,
+      partyId: party?.rows[0]?.id ?? null,
       amountPaise: BigInt(parsed.data.amountPaise),
       purpose,
-      counterpartySnapshot: destinationAccount?.name ?? parsed.data.externalDestination ?? null,
+      counterpartySnapshot: destinationAccount?.name ?? party?.rows[0]?.name ?? parsed.data.externalDestination ?? null,
       userId: req.user?.id ?? null,
       idempotencyKey: `custody-transfer:${parsed.data.idempotencyKey}`,
       out: sourceLots,
@@ -3641,6 +3816,7 @@ app.post("/custody/transfers", requireRole("OWNER", "ACCOUNTS"), async (req, res
       linkedRecord, JSON.stringify({ fromCustodyId: parsed.data.fromCustodyId, sourceBalancePaise: source.toString() }),
       JSON.stringify({
         toCustodyId: parsed.data.toCustodyId ?? null,
+        partyId: party?.rows[0]?.id ?? null,
         externalDestination: parsed.data.externalDestination ?? null,
         purpose,
         amountPaise: parsed.data.amountPaise,

@@ -407,6 +407,90 @@ describe("concurrent money writes on PostgreSQL", () => {
     retainAppendOnlyFixture({ vendorId, custodyId });
   });
 
+  it("reconciles company bank entries and records party-linked cash spending", async () => {
+    const bank = await request(app).post("/bank-accounts").set("x-test-role", "OWNER").send({
+      name: `Ledger bank ${randomUUID()}`,
+      bankName: "Example Bank",
+      accountNo: `9876${BigInt(`0x${randomUUID().replaceAll("-", "")}`).toString().slice(0, 8)}`,
+    });
+    expect(bank.status, JSON.stringify(bank.body)).toBe(201);
+    const vendorId = `bank-ledger-vendor-${randomUUID()}`;
+    await createVendor(vendorId);
+    const date = kolkataDate();
+    const transfer = await request(app).post("/transfers").set("x-test-role", "OWNER").send({
+      vendorId,
+      date,
+      amountPaise: 5000,
+      utr: `UTR-LEDGER-OUT-${randomUUID()}`,
+      bankAccountId: bank.body.id,
+      purpose: "Company bank ledger test",
+      idempotencyKey: randomUUID(),
+    });
+    expect(transfer.status, JSON.stringify(transfer.body)).toBe(201);
+    const incoming = await request(app).post("/bank-entries").set("x-test-role", "OWNER").send({
+      vendorId,
+      bankAccountId: bank.body.id,
+      date,
+      amountPaise: 2000,
+      utr: `UTR-LEDGER-IN-${randomUUID()}`,
+      purpose: "Company bank ledger test",
+      idempotencyKey: randomUUID(),
+    });
+    expect(incoming.status, JSON.stringify(incoming.body)).toBe(201);
+    const bankLedger = await request(app).get(`/bank-accounts/${bank.body.id}/ledger`).set("x-test-role", "CEO");
+    expect(bankLedger.status).toBe(200);
+    expect(bankLedger.body).toMatchObject({
+      balanceType: "RECORDED_TRANSACTIONS",
+      currentPaise: "-3000",
+    });
+    expect(bankLedger.body.items.map((entry: { direction: string }) => entry.direction)).toEqual(["OUT", "IN"]);
+
+    const party = await request(app).post("/parties").set("x-test-role", "OWNER").send({
+      name: `Expense party ${randomUUID()}`,
+      kind: "EXPENSE_HEAD",
+    });
+    expect(party.status, JSON.stringify(party.body)).toBe(201);
+    const custodyId = `party-custody-${randomUUID()}`;
+    await createCustodyAccount(custodyId);
+    await createOpeningCash({
+      custodyId,
+      openingId: randomUUID(),
+      lotId: `party-lot-${randomUUID()}`,
+      amountPaise: 5000,
+      date,
+    });
+    const expenseKey = randomUUID();
+    const expense = await request(app).post("/custody/transfers").set("x-test-role", "ACCOUNTS").send({
+      fromCustodyId: custodyId,
+      partyId: party.body.id,
+      amountPaise: 3000,
+      date,
+      purpose: "Office supplies",
+      idempotencyKey: expenseKey,
+    });
+    expect(expense.status, JSON.stringify(expense.body)).toBe(201);
+    const partyMovement = await pool.query(`SELECT "id","partyId" FROM "CashMovement" WHERE "sourceId"=$1`, [expense.body.linkedRecord]);
+    expect(partyMovement.rows).toHaveLength(1);
+    expect(partyMovement.rows[0].partyId).toBe(party.body.id);
+    const partyLedger = await request(app).get(`/parties/${party.body.id}/ledger`).set("x-test-role", "OWNER");
+    expect(partyLedger.status).toBe(200);
+    expect(partyLedger.body.netPaidPaise).toBe("3000");
+
+    const reversal = await request(app).post(`/entries/${encodeURIComponent(expense.body.linkedRecord)}/reverse`)
+      .set("x-test-role", "ACCOUNTS")
+      .send({
+        entity: "CustodyMovement",
+        reason: "Reverse this expense after the vendor corrected the record",
+        idempotencyKey: randomUUID(),
+      });
+    expect(reversal.status).toBe(202);
+    const approved = await request(app).post(`/reversals/${reversal.body.id}/approve`).set("x-test-role", "CEO").send({});
+    expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+    const reversedPartyLedger = await request(app).get(`/parties/${party.body.id}/ledger`).set("x-test-role", "OWNER");
+    expect(reversedPartyLedger.body.netPaidPaise).toBe("0");
+    retainAppendOnlyFixture({ vendorId, custodyId });
+  });
+
   it("counts, approves, and date-locks a cash close", async () => {
     const date = shiftedDate(kolkataDate(), -200);
     const preview = await request(app).get(`/day-close?date=${date}`).set("x-test-role", "OWNER");

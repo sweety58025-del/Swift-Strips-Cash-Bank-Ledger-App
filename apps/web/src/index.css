@@ -649,6 +649,30 @@ body { background: var(--canvas); color: var(--ink); }
 .day-close-count-form textarea{min-height:38px;resize:vertical}
 .day-close-count-form .primary-button{min-height:38px;white-space:nowrap}
 @media(max-width:700px){.day-close-count-form{grid-template-columns:1fr}.day-close-count-form .primary-button{width:100%}}
+.bank-account-form,.party-create-form{display:grid;grid-template-columns:1fr 1fr 1.3fr auto;align-items:end;gap:10px;padding:14px}
+.bank-account-form>strong{grid-column:1/-1}
+.bank-account-form label,.party-create-form label,.bank-ledger-toolbar label{display:grid;gap:5px;color:var(--muted);font-size:10px;font-weight:700}
+.bank-account-form input,.party-create-form input,.party-create-form select,.bank-ledger-toolbar select,.bank-ledger-toolbar input{width:100%;height:36px;padding:0 8px;border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--ink);font:inherit}
+.bank-account-form .primary-button,.party-create-form .primary-button{min-height:36px;white-space:nowrap}
+.bank-ledger-panel{padding:0;overflow:hidden}
+.bank-ledger-toolbar{display:grid;grid-template-columns:minmax(220px,2fr) minmax(140px,1fr) minmax(140px,1fr);align-items:end;gap:10px;padding:14px;border-bottom:1px solid var(--line)}
+.bank-ledger-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;padding:14px}
+.bank-ledger-summary article{display:grid;gap:5px;padding:12px;border:1px solid var(--line);border-radius:8px}
+.bank-ledger-summary span{color:var(--muted);font-size:10px}
+.bank-ledger-summary strong{font-size:15px}
+.party-create-form{grid-template-columns:2fr 1fr auto;margin-bottom:12px}
+.party-ledger-layout{display:grid;grid-template-columns:minmax(250px,.8fr) minmax(0,1.8fr);align-items:start;gap:12px}
+.party-list-panel,.party-statement-panel{min-width:0;padding:0;overflow:hidden}
+.party-list-panel>h2{margin:0;padding:15px;border-bottom:1px solid var(--line);font-size:13px}
+.party-list{display:grid}
+.party-list>button{display:flex;justify-content:space-between;align-items:center;gap:10px;width:100%;min-height:58px;padding:10px 13px;border:0;border-bottom:1px solid var(--line);background:var(--surface);color:var(--ink);text-align:left;cursor:pointer}
+.party-list>button.selected{background:var(--canvas)}
+.party-list>button span{display:grid;gap:4px;min-width:0}
+.party-list>button strong{font-size:10px}
+.party-list>button small{color:var(--muted);font-size:9px}
+.party-statement-panel>.panel-heading{padding:14px}
+.party-statement-panel>.panel-heading h2{margin:2px 0 0;font-size:15px}
+@media(max-width:760px){.bank-account-form,.party-create-form{grid-template-columns:1fr}.bank-account-form>strong{grid-column:1}.bank-ledger-toolbar{grid-template-columns:1fr 1fr}.bank-ledger-toolbar label:first-child{grid-column:1/-1}.bank-ledger-summary{grid-template-columns:1fr}.party-ledger-layout{grid-template-columns:1fr}}
 .opening-direction button.selected.take{border-color:#14834b;background:#e8faf1;color:#075b3d;box-shadow:inset 0 0 0 1px #14834b}
 .opening-direction button.selected.pay{border-color:#f97316;background:#fff3e8;color:#8a3c00;box-shadow:inset 0 0 0 1px #f97316}
 .opening-type-label{margin-bottom:-7px;color:var(--muted);font-size:11px;font-weight:700}

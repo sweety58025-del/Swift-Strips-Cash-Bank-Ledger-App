@@ -891,10 +891,26 @@ function VendorLedger({ id, userRole }: { id: string; userRole?: UserRole }) {
     try {
       const amountPaise = amountToPaise(amount);
       if (!window.confirm(`Record incoming bank credit of ${rupees(String(amountPaise))} for this vendor?`)) return;
+      const bankAccounts = (await api("/api/bank-accounts")).items as CompanyBankAccount[];
+      let bankAccountId = bankAccounts.length === 1 ? bankAccounts[0].id : undefined;
+      if (bankAccounts.length > 1) {
+        const choice = window.prompt(
+          `Select company bank account number:\n${bankAccounts.map((account, index) => `${index + 1}. ${account.name} · ${account.bankName} · •••• ${account.accountNoLast4}`).join("\n")}`,
+          "1",
+        );
+        if (choice === null) return;
+        const selected = Number(choice);
+        if (!Number.isInteger(selected) || selected < 1 || selected > bankAccounts.length) {
+          setError("Select a valid company bank account number.");
+          return;
+        }
+        bankAccountId = bankAccounts[selected - 1].id;
+      }
       await api("/api/bank-entries", {
         method: "POST",
         body: JSON.stringify({
           vendorId: id,
+          ...(bankAccountId ? { bankAccountId } : {}),
           date: indiaDateInputValue(new Date()),
           amountPaise,
           utr,
@@ -1450,8 +1466,10 @@ function CashDistributionTransferModal({
   const office = cashAccounts.find((account) => /office/i.test(account.name));
   const [fromCustodyId, setFromCustodyId] = useState(initialSourceId);
   const [toCustodyId, setToCustodyId] = useState("");
-  const [destinationMode, setDestinationMode] = useState<"custody" | "external">("custody");
+  const [destinationMode, setDestinationMode] = useState<"custody" | "external" | "party">("custody");
   const [externalDestination, setExternalDestination] = useState("");
+  const [partyId, setPartyId] = useState("");
+  const [parties, setParties] = useState<Array<{ id: string; name: string; kind: string }>>([]);
   const [purpose, setPurpose] = useState("");
   const [amount, setAmount] = useState("");
   const [date, setDate] = useState(dateInputValue(new Date()));
@@ -1470,6 +1488,12 @@ function CashDistributionTransferModal({
   };
   const splitTotal = cashAccounts.reduce((total, account) => total + splitAmountPaise(account.id), 0);
   const splitRemaining = BigInt(unallocatedPaise) - BigInt(splitTotal);
+
+  useEffect(() => {
+    if (destinationMode !== "party") return;
+    api("/api/parties").then((response) => setParties(response.items.filter((party: { active: boolean }) => party.active)))
+      .catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load parties"));
+  }, [destinationMode]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -1491,6 +1515,10 @@ function CashDistributionTransferModal({
       setError("Enter the place or person receiving the cash and its purpose.");
       return;
     }
+    if (destinationMode === "party" && (!partyId || !purpose.trim())) {
+      setError("Select a party and enter the payment purpose.");
+      return;
+    }
     setSaving(true);
     try {
       await api("/api/custody/transfers", {
@@ -1499,7 +1527,9 @@ function CashDistributionTransferModal({
           fromCustodyId: source.id,
           ...(destinationMode === "custody"
             ? { toCustodyId: destination?.id }
-            : { externalDestination: externalDestination.trim(), purpose: purpose.trim() }),
+            : destinationMode === "party"
+              ? { partyId, purpose: purpose.trim() }
+              : { externalDestination: externalDestination.trim(), purpose: purpose.trim() }),
           amountPaise,
           date,
           note: note || undefined,
@@ -1561,17 +1591,20 @@ function CashDistributionTransferModal({
           <form className="cash-transfer-form" onSubmit={submit}>
             <p className="cash-transfer-intro">Start with the ledger holding the cash. Choose another ledger to transfer it, or choose an outside person or place to record cash spent.</p>
             <label>Cash source ledger<select aria-label="Cash paid from" value={source?.id ?? ""} onChange={(event) => setFromCustodyId(event.target.value)} required><option value="" disabled>Select source ledger</option>{cashAccounts.map((account) => <option value={account.id} key={account.id}>{account.name} · available {rupees(account.balancePaise)}</option>)}</select></label>
-            <label>Movement type<select aria-label="Movement type" value={destinationMode} onChange={(event) => setDestinationMode(event.target.value as "custody" | "external")}><option value="custody">Move to another cash ledger</option><option value="external">Pay / hand cash to a place or person</option></select></label>
+            <label>Movement type<select aria-label="Movement type" value={destinationMode} onChange={(event) => setDestinationMode(event.target.value as "custody" | "external" | "party")}><option value="custody">Move to another cash ledger</option><option value="party">Pay a recorded person, place or expense party</option><option value="external">Pay / hand cash to an unlisted place or person</option></select></label>
             {destinationMode === "custody" ? (
               <label>Cash received at<select aria-label="Cash received at" value={destination?.id ?? ""} onChange={(event) => setToCustodyId(event.target.value)} required><option value="" disabled>Select destination ledger</option>{cashAccounts.filter((account) => account.id !== source?.id).map((account) => <option value={account.id} key={account.id}>{account.name} · {rupees(account.balancePaise)}</option>)}</select></label>
-            ) : <>
+            ) : destinationMode === "party" ? <>
+              <label>Party<select aria-label="Cash payment party" value={partyId} onChange={(event) => setPartyId(event.target.value)} required><option value="">Select a recorded party</option>{parties.map((party) => <option key={party.id} value={party.id}>{party.name} · {party.kind.replaceAll("_", " ").toLowerCase()}</option>)}</select></label>
+              <label>Purpose<input value={purpose} onChange={(event) => setPurpose(event.target.value)} placeholder="e.g. wages, supplies, site expenses" required /></label>
+            </> : <>
               <label>Paid / handed to<input value={externalDestination} onChange={(event) => setExternalDestination(event.target.value)} placeholder="e.g. site supervisor, supplier, project site" required /></label>
               <label>Purpose<input value={purpose} onChange={(event) => setPurpose(event.target.value)} placeholder="e.g. wages, supplies, site expenses" required /></label>
             </>}
             <label>Amount to Pay (₹)<input inputMode="decimal" value={amount} onChange={(event) => setAmount(event.target.value)} placeholder="e.g. 2000" /></label>
             <label>Date Cash Paid / Sent<input type="date" max={dateInputValue(new Date())} value={date} onChange={(event) => setDate(event.target.value)} /></label>
             <label className="cash-transfer-note">Note (Optional)<input value={note} onChange={(event) => setNote(event.target.value)} placeholder="Add supporting details" /></label>
-            <aside className="cash-transfer-preview"><p>{destinationMode === "custody" ? "Automatic paired ledger entries:" : "Cash-out ledger entry:"}</p><ol><li>{source?.name ?? "Source"} Books: <strong>{destinationMode === "custody" ? `Cash sent to ${destination?.name ?? "destination"}` : `Cash paid to ${externalDestination || "recipient"}${purpose ? ` · ${purpose}` : ""}`}</strong><b className="cash-out">−{rupees(String(amountPaise))}</b></li>{destinationMode === "custody" && <li>{destination?.name ?? "Destination"} Books: <strong>Cash received from {source?.name ?? "source"}</strong><b className="cash-in">+{rupees(String(amountPaise))}</b></li>}</ol></aside>
+            <aside className="cash-transfer-preview"><p>{destinationMode === "custody" ? "Automatic paired ledger entries:" : "Cash-out ledger entry:"}</p><ol><li>{source?.name ?? "Source"} Books: <strong>{destinationMode === "custody" ? `Cash sent to ${destination?.name ?? "destination"}` : `Cash paid to ${destinationMode === "party" ? parties.find((party) => party.id === partyId)?.name ?? "party" : externalDestination || "recipient"}${purpose ? ` · ${purpose}` : ""}`}</strong><b className="cash-out">−{rupees(String(amountPaise))}</b></li>{destinationMode === "custody" && <li>{destination?.name ?? "Destination"} Books: <strong>Cash received from {source?.name ?? "source"}</strong><b className="cash-in">+{rupees(String(amountPaise))}</b></li>}</ol></aside>
             {error && <p className="opening-error" role="alert">{error}</p>}
             <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit" disabled={saving || userRole === "CEO" || !cashAccounts.length || (destinationMode === "custody" && cashAccounts.length < 2)}>{saving ? "Saving…" : destinationMode === "custody" ? "Record Transfer" : "Record Cash Out"}</button></div>
           </form>
@@ -1998,6 +2031,218 @@ function DayClosePage({ userRole }: { userRole?: UserRole }) {
   );
 }
 
+type CompanyBankAccount = { id: string; name: string; bankName: string; accountNoLast4: string };
+type CompanyBankEntry = {
+  id: string;
+  date: string;
+  direction: "IN" | "OUT";
+  amountPaise: string;
+  utr: string;
+  purpose: string | null;
+  vendorName: string | null;
+  isReversal: boolean;
+  reversalEntity: string;
+  reversalEntityId: string;
+  reversalState: string | null;
+  runningPaise: string;
+};
+
+function CompanyBankLedgerPage({ userRole }: { userRole?: UserRole }) {
+  const [accounts, setAccounts] = useState<CompanyBankAccount[]>([]);
+  const [accountId, setAccountId] = useState("");
+  const [ledger, setLedger] = useState<{ account: CompanyBankAccount; balanceType: string; openingPaise: string; closingPaise: string; currentPaise: string; items: CompanyBankEntry[] }>();
+  const [name, setName] = useState("");
+  const [bankName, setBankName] = useState("");
+  const [accountNo, setAccountNo] = useState("");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const [reloadToken, setReloadToken] = useState(0);
+
+  useEffect(() => {
+    api("/api/bank-accounts").then((response) => {
+      setAccounts(response.items);
+      setAccountId((current) => current || response.items[0]?.id || "");
+    }).catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load company bank accounts"));
+  }, [reloadToken]);
+
+  const loadLedger = useCallback(async () => {
+    if (!accountId) {
+      setLedger(undefined);
+      return;
+    }
+    try {
+      setLoading(true);
+      setError("");
+      const query = new URLSearchParams();
+      if (from) query.set("from", from);
+      if (to) query.set("to", to);
+      const suffix = query.size ? `?${query}` : "";
+      setLedger(await api(`/api/bank-accounts/${encodeURIComponent(accountId)}/ledger${suffix}`));
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to load company bank ledger");
+    } finally {
+      setLoading(false);
+    }
+  }, [accountId, from, to]);
+
+  useEffect(() => { void loadLedger(); }, [loadLedger, reloadToken]);
+
+  async function createAccount(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    try {
+      setError("");
+      setMessage("");
+      const created = await api("/api/bank-accounts", {
+        method: "POST",
+        body: JSON.stringify({ name, bankName, accountNo }),
+      });
+      setName("");
+      setBankName("");
+      setAccountNo("");
+      setAccountId(created.id);
+      setMessage("Company bank account added.");
+      setReloadToken((current) => current + 1);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to add company bank account");
+    }
+  }
+
+  async function requestReversal(entry: CompanyBankEntry) {
+    if (!window.confirm("Request a reversal for this bank entry? Only an Owner or CEO can approve it.")) return;
+    const reason = window.prompt("Reason for requesting this reversal (at least 20 characters):", "");
+    if (reason === null) return;
+    if (reason.trim().length < 20) {
+      setError("Enter a reversal reason of at least 20 characters.");
+      return;
+    }
+    try {
+      await api(`/api/entries/${encodeURIComponent(entry.reversalEntityId)}/reverse`, {
+        method: "POST",
+        body: JSON.stringify({ entity: entry.reversalEntity, reason: reason.trim(), idempotencyKey: crypto.randomUUID() }),
+      });
+      setMessage("Reversal request submitted; the bank balance has not changed.");
+      setReloadToken((current) => current + 1);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to request bank-entry reversal");
+    }
+  }
+
+  return (
+    <main className="workspace-main">
+      <header className="page-heading"><div><p className="eyebrow">Ledgers · Company bank</p><h1>Company bank</h1><p>Bank activity is shown as recorded transactions until a verified opening balance is available.</p></div></header>
+      {error && <div className="inline-error" role="alert">{error}</div>}
+      {message && <div className="inline-success" role="status">{message}</div>}
+      {userRole !== "CEO" && <form className="panel bank-account-form" onSubmit={(event) => void createAccount(event)}>
+        <strong>Add company bank account</strong>
+        <label>Account label<input value={name} onChange={(event) => setName(event.target.value)} maxLength={80} required /></label>
+        <label>Bank name<input value={bankName} onChange={(event) => setBankName(event.target.value)} maxLength={100} required /></label>
+        <label>Account number<input value={accountNo} onChange={(event) => setAccountNo(event.target.value)} inputMode="numeric" minLength={4} maxLength={34} required /></label>
+        <button className="primary-button" type="submit">Add account</button>
+      </form>}
+      <section className="panel bank-ledger-panel">
+        <div className="bank-ledger-toolbar">
+          <label>Account<select aria-label="Company bank account" value={accountId} onChange={(event) => setAccountId(event.target.value)}><option value="">Select account</option>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name} · {account.bankName} · •••• {account.accountNoLast4}</option>)}</select></label>
+          <label>From<input type="date" value={from} max={to || undefined} onChange={(event) => setFrom(event.target.value)} /></label>
+          <label>To<input type="date" value={to} min={from || undefined} onChange={(event) => setTo(event.target.value)} /></label>
+        </div>
+        {!accounts.length ? <EmptyState title="No company bank accounts" detail="Add an account to see bank transfers and incoming bank entries." /> : loading ? <div className="list-skeleton"><div /><div /><div /></div> : !ledger?.items.length ? <EmptyState title="No bank activity in this range" detail="Outgoing transfers and incoming bank entries linked to this account will appear here." /> : (
+          <>
+            <div className="bank-ledger-summary"><article><span>Opening · recorded only</span><strong>{rupees(ledger.openingPaise)}</strong></article><article><span>Closing · recorded only</span><strong>{rupees(ledger.closingPaise)}</strong></article><article><span>Current · recorded only</span><strong>{rupees(ledger.currentPaise)}</strong></article></div>
+            <div className="vendor-table-wrap"><table className="data-table"><thead><tr><th>Date / UTR</th><th>Entry</th><th>Debit</th><th>Credit</th><th>Running total</th></tr></thead><tbody>
+              {ledger.items.map((entry) => {
+                const reversalState = entry.reversalState?.toLowerCase() ?? "not requested";
+                const canReverse = userRole !== "CEO" && !entry.isReversal && !["requested", "approved"].includes(reversalState);
+                return <tr key={entry.id}>
+                  <td><strong>{entry.utr}</strong><small>{new Date(entry.date).toLocaleDateString("en-IN")} {entry.vendorName ? `· ${entry.vendorName}` : ""}</small></td>
+                  <td><strong>{entry.isReversal ? "Reversal" : entry.direction === "OUT" ? "Transfer out" : "Bank received"}</strong><small>{entry.purpose ?? ""} · reversal {reversalState}{canReverse && <> · <button className="text-button" type="button" onClick={() => void requestReversal(entry)}>Request reversal</button></>}</small></td>
+                  <td>{entry.direction === "OUT" ? rupees(entry.amountPaise) : "—"}</td><td>{entry.direction === "IN" ? rupees(entry.amountPaise) : "—"}</td><td><strong>{rupees(entry.runningPaise)}</strong></td>
+                </tr>;
+              })}
+            </tbody></table></div>
+          </>
+        )}
+      </section>
+    </main>
+  );
+}
+
+type PartyEntry = { id: string; date: string; type: string; amountPaise: string; purpose: string | null; reversesId: string | null; runningPaise: string; recordedBy: string | null };
+type PartyRecord = { id: string; name: string; kind: string; active: boolean; entryCount: number; netPaidPaise: string };
+
+function PartyLedgersPage({ userRole }: { userRole?: UserRole }) {
+  const [parties, setParties] = useState<PartyRecord[]>([]);
+  const [selectedId, setSelectedId] = useState("");
+  const [items, setItems] = useState<PartyEntry[]>([]);
+  const [partyName, setPartyName] = useState("");
+  const [kind, setKind] = useState<"PERSON" | "PLACE" | "EXPENSE_HEAD">("PERSON");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const [reloadToken, setReloadToken] = useState(0);
+  const selected = parties.find((party) => party.id === selectedId);
+
+  useEffect(() => {
+    api("/api/parties").then((response) => {
+      setParties(response.items);
+      setSelectedId((current) => current || response.items[0]?.id || "");
+    }).catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load parties"));
+  }, [reloadToken]);
+
+  useEffect(() => {
+    if (!selectedId) {
+      setItems([]);
+      return;
+    }
+    let active = true;
+    setLoading(true);
+    api(`/api/parties/${encodeURIComponent(selectedId)}/ledger`)
+      .then((response) => { if (active) setItems(response.items); })
+      .catch((caught) => { if (active) setError(caught instanceof Error ? caught.message : "Unable to load party ledger"); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [selectedId, reloadToken]);
+
+  async function createParty(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    try {
+      setError("");
+      const created = await api("/api/parties", { method: "POST", body: JSON.stringify({ name: partyName, kind }) });
+      setPartyName("");
+      setSelectedId(created.id);
+      setMessage("Party added. Posted spending is recorded separately from vendor balances.");
+      setReloadToken((current) => current + 1);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to create party");
+    }
+  }
+
+  return (
+    <main className="workspace-main">
+      <header className="page-heading"><div><p className="eyebrow">Ledgers · Parties</p><h1>People, places &amp; expenses</h1><p>Record cash paid to non-vendor parties. Totals show net cash spent, not an unpaid liability.</p></div></header>
+      {error && <div className="inline-error" role="alert">{error}</div>}
+      {message && <div className="inline-success" role="status">{message}</div>}
+      {userRole !== "CEO" && <form className="panel party-create-form" onSubmit={(event) => void createParty(event)}>
+        <label>Party name<input value={partyName} onChange={(event) => setPartyName(event.target.value)} maxLength={120} required /></label>
+        <label>Type<select value={kind} onChange={(event) => setKind(event.target.value as typeof kind)}><option value="PERSON">Person</option><option value="PLACE">Place</option><option value="EXPENSE_HEAD">Expense head</option></select></label>
+        <button className="primary-button" type="submit">Add party</button>
+      </form>}
+      <section className="party-ledger-layout">
+        <div className="panel party-list-panel">
+          <h2>Party directory</h2>
+          {!parties.length ? <EmptyState title="No parties recorded" detail="Add a person, place or expense head before recording a linked cash payment." /> : <div className="party-list">{parties.map((party) => <button key={party.id} className={selectedId === party.id ? "selected" : ""} type="button" onClick={() => setSelectedId(party.id)}><span><strong>{party.name}</strong><small>{party.kind === "EXPENSE_HEAD" ? "Expense head" : party.kind.toLowerCase()} · {party.entryCount} entries</small></span><strong>{rupees(party.netPaidPaise)}</strong></button>)}</div>}
+        </div>
+        <section className="panel party-statement-panel">
+          <div className="panel-heading"><div><p className="eyebrow">Party statement</p><h2>{selected?.name ?? "Select a party"}</h2></div>{selected && <strong>Net paid {rupees(selected.netPaidPaise)}</strong>}</div>
+          {!selected ? <EmptyState title="Select a party" detail="The party's recorded cash payments and reversals will appear here." /> : loading ? <div className="list-skeleton"><div /><div /><div /></div> : !items.length ? <EmptyState title="No posted cash spending" detail="Use Cash register → Move / spend → Pay a recorded party to create the first statement entry." /> : <div className="vendor-table-wrap"><table className="data-table"><thead><tr><th>Date</th><th>Purpose</th><th>Cash paid</th><th>Running net paid</th></tr></thead><tbody>{items.map((entry) => <tr key={entry.id}><td>{new Date(entry.date).toLocaleDateString("en-IN")}</td><td><strong>{entry.reversesId ? "Approved reversal" : entry.purpose ?? entry.type}</strong><small>{entry.recordedBy ?? "Actor not recorded"}</small></td><td>{entry.reversesId ? `−${rupees(entry.amountPaise)}` : rupees(entry.amountPaise)}</td><td>{rupees(entry.runningPaise)}</td></tr>)}</tbody></table></div>}
+        </section>
+      </section>
+    </main>
+  );
+}
+
 type ReversalApproval = {
   id: string;
   entityType: string;
@@ -2364,6 +2609,8 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
     vendors: { title: "Vendors", eyebrow: "Ledgers", detail: "Vendor balances and account records" },
     exchanges: { title: "Exchanges", eyebrow: "Ledgers", detail: "Transfers and cash receipts" },
     matching: { title: "Matching", eyebrow: "Reconciliation", detail: "Match vendor bank and cash entries" },
+    "bank-ledgers": { title: "Company bank", eyebrow: "Ledgers", detail: "Company bank activity and recorded balance" },
+    parties: { title: "Parties", eyebrow: "Ledgers", detail: "People, places and expense statements" },
     cash: { title: "Cash register", eyebrow: "Ledgers", detail: "Cash-in-hand activity and reconciliation" },
     custody: { title: "Custody", eyebrow: "Ledgers", detail: "Named cash custodian balances" },
     "custody/home": { title: "Home Custody", eyebrow: "Cash ledgers", detail: "Home cash balance, movements and activity" },
@@ -2381,6 +2628,8 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
       { id: "vendors", label: "Vendors", icon: <Users size={18} /> },
       { id: "exchanges", label: "Exchanges", icon: <ArrowLeftRight size={18} /> },
       { id: "matching", label: "Match entries", icon: <ArrowLeftRight size={18} /> },
+      { id: "bank-ledgers", label: "Company bank", icon: <Building2 size={18} /> },
+      { id: "parties", label: "People & expenses", icon: <Users size={18} /> },
       { id: "cash", label: "Cash register", icon: <Wallet size={18} /> },
     ] },
     { title: "Cash ledgers", items: [
@@ -2409,6 +2658,8 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   else if (route === "cash") content = <CustodyPage cashRegister userRole={user?.role} />;
   else if (route === "exchanges") content = <ExchangesPage dateFilter={dateFilter} onDateFilterChange={setDateFilter} />;
   else if (route === "matching") content = <ExchangeMatchingPage userRole={user?.role} />;
+  else if (route === "bank-ledgers") content = <CompanyBankLedgerPage userRole={user?.role} />;
+  else if (route === "parties") content = <PartyLedgersPage userRole={user?.role} />;
   else if (route === "approvals") content = <ReversalApprovals userRole={user?.role} />;
   else if (route === "day-close") content = <DayClosePage userRole={user?.role} />;
   else if (route === "reports") content = <PendingFeaturePage title="Reports" eyebrow="Control" detail="Generate vendor statements and reconciliation reports." />;

@@ -298,7 +298,9 @@ as placeholders after their phase is approved.
   ledgers are not switched in this release. Affected account and Cash Pool
   reconciliation must pass inside each write transaction.
 - G1 source-lot movement, G2 matching, G5 payment-linked partial returns, and
-  G12 day close are implemented. G3, G4, and G13 remain deferred.
+  G12 day close are implemented. G3 company-bank accounts and statements, and
+  G4 party directories and linked cash-spend statements, are implemented.
+  G13 proof attachment and viewing remain deferred.
 
 ## 5. Existing `TO_PAY` cash openings
 
@@ -398,8 +400,8 @@ restore, migration, and deployment.
 - Phase 4: lot schema/backfill; legacy remains the general balance source.
 - Phase 5/6 first release: Home and Office dual writes, source-lot statements,
   returns, in-transit decisions, and Owner reversal decisions. G1 and G5 are
-  tested. G2 and G12 are implemented; G3, G4, and G13 remain expected failures
-  with deferral reasons.
+  tested. G2, G3, G4, and G12 are implemented. G13 remains an expected failure
+  until proof attachment and access-controlled viewing are delivered.
 - Later work: remaining API/screens and full ledger cutover; then a restored
   production-copy rehearsal and staging trial. Neither is authorized here.
 

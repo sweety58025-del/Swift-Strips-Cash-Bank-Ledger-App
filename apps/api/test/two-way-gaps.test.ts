@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
+import { randomUUID } from "node:crypto";
 import { app, pool } from "../src/index";
 
 const clientQuery = vi.fn();
@@ -74,14 +75,45 @@ describe("two-way ledger gap reproductions", () => {
     expect(response.body).toHaveProperty("cashEntries");
   });
 
-  it.fails("G3 (deferred: standalone bank ledger in the first release): exposes company-bank account ledger entries", async () => {
-    const response = await request(app).get("/bank-accounts/bank-1/ledger").set("x-test-role", "CEO");
+  it("G3: exposes company-bank account ledger entries", async () => {
+    await pool.query(`
+      INSERT INTO "User" ("id","email","passwordHash","name","role","createdAt","updatedAt")
+      VALUES ('test-owner','gap-owner@local.test','test-hash','Gap test owner','OWNER',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+      ON CONFLICT ("id") DO NOTHING
+    `);
+    const bank = await request(app).post("/bank-accounts").set("x-test-role", "OWNER").send({
+      name: "Gap test bank",
+      bankName: "Example Bank",
+      accountNo: `1234${BigInt(`0x${randomUUID().replaceAll("-", "")}`).toString().slice(0, 8)}`,
+    });
+    expect(bank.status, JSON.stringify(bank.body)).toBe(201);
+    const response = await request(app).get(`/bank-accounts/${bank.body.id}/ledger`).set("x-test-role", "CEO");
     expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      balanceType: "RECORDED_TRANSACTIONS",
+      openingPaise: "0",
+      closingPaise: "0",
+      items: [],
+    });
   });
 
-  it.fails("G4 (deferred: party directory and ledgers in the first release): exposes party records and ledgers instead of only free-text recipients", async () => {
+  it("G4: exposes party records and ledgers instead of only free-text recipients", async () => {
+    await pool.query(`
+      INSERT INTO "User" ("id","email","passwordHash","name","role","createdAt","updatedAt")
+      VALUES ('test-owner','gap-owner@local.test','test-hash','Gap test owner','OWNER',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+      ON CONFLICT ("id") DO NOTHING
+    `);
+    const created = await request(app).post("/parties").set("x-test-role", "OWNER").send({
+      name: `Gap test person ${randomUUID()}`,
+      kind: "PERSON",
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
     const response = await request(app).get("/parties").set("x-test-role", "OWNER");
     expect(response.status).toBe(200);
+    expect(response.body.items.some((party: { id: string }) => party.id === created.body.id)).toBe(true);
+    const ledger = await request(app).get(`/parties/${created.body.id}/ledger`).set("x-test-role", "OWNER");
+    expect(ledger.status).toBe(200);
+    expect(ledger.body).toMatchObject({ netPaidPaise: "0", items: [] });
   });
 
   it("G5: records a return against the original cash payment", async () => {
