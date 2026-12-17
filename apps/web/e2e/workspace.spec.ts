@@ -858,6 +858,55 @@ test("records a bank payment from Single Ledger Entry without selecting a compan
   expect(submitted).not.toHaveProperty("bankAccountId");
 });
 
+test("downloads a filtered vendor statement and Excel reconciliation report", async ({ page }) => {
+  const reportRequests: string[] = [];
+  await page.route("**/api/vendors*", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ items: [{
+      id: "vendor-1",
+      name: "Example Supplier",
+      phone: "9876543210",
+      status: "ACTIVE",
+      accountNoLast4: "1234",
+      netPaise: "-1234500",
+      statusText: "Vendor owes us ₹12,345",
+      pendingDays: 2,
+    }] }),
+  }));
+  await page.route("**/api/reports/**", async (route) => {
+    const url = new URL(route.request().url());
+    reportRequests.push(url.toString());
+    const filename = url.pathname.includes("vendor-statement") ? "swift-vendor-statement.csv" : "swift-reconciliation.xlsx";
+    await route.fulfill({
+      status: 200,
+      contentType: url.searchParams.get("format") === "xlsx"
+        ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        : "text/csv",
+      headers: { "Content-Disposition": `attachment; filename="${filename}"` },
+      body: "report",
+    });
+  });
+  await page.goto("/");
+  await page.getByRole("link", { name: "Reports", exact: true }).click();
+  await page.getByLabel("Vendor").selectOption("vendor-1");
+  await page.getByLabel("From").fill("2026-12-01");
+  await page.getByLabel("To").fill("2026-12-10");
+
+  const statementDownload = page.waitForEvent("download");
+  await page.getByRole("link", { name: "Download CSV" }).first().click();
+  expect((await statementDownload).suggestedFilename()).toBe("swift-vendor-statement.csv");
+
+  const reconciliationDownload = page.waitForEvent("download");
+  await page.getByRole("link", { name: "Download Excel" }).last().click();
+  expect((await reconciliationDownload).suggestedFilename()).toBe("swift-reconciliation.xlsx");
+  expect(reportRequests).toHaveLength(2);
+  expect(reportRequests[0]).toContain("vendorId=vendor-1");
+  expect(reportRequests[0]).toContain("from=2026-12-01");
+  expect(reportRequests[0]).toContain("to=2026-12-10");
+  expect(reportRequests[1]).toContain("format=xlsx");
+});
+
 test("assigns a manual vendor cash receipt to the selected custody ledger", async ({ page }) => {
   let submitted: Record<string, unknown> | undefined;
   await page.route("**/api/custody", (route) => route.fulfill({

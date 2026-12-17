@@ -1976,6 +1976,50 @@ function PendingFeaturePage({ title, eyebrow, detail }: { title: string; eyebrow
   return <main className="workspace-main"><header className="page-heading"><div><p className="eyebrow">{eyebrow}</p><h1>{title}</h1><p>{detail}</p></div></header><section className="panel feature-pending"><span className="feature-pending-icon"><FileClock size={20} /></span><h2>This view is not connected yet</h2><p>No sample or placeholder records are shown. The API endpoint for this view still needs to be implemented.</p><a className="secondary-button" href="#dashboard">Return to dashboard</a></section></main>;
 }
 
+function ReportsPage() {
+  const [vendors, setVendors] = useState<Vendor[]>([]);
+  const [vendorId, setVendorId] = useState("");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    api("/api/vendors?search=")
+      .then((response) => setVendors(response.items))
+      .catch((caught) => setError(caught instanceof Error ? caught.message : "Unable to load vendors"));
+  }, []);
+  function reportUrl(path: string, format: "csv" | "xlsx") {
+    const params = new URLSearchParams({ format });
+    if (path.includes("vendor-statement")) params.set("vendorId", vendorId);
+    if (from) params.set("from", from);
+    if (to) params.set("to", to);
+    return `/api/reports/${path}?${params}`;
+  }
+  const filters = <div className="report-filters">
+    <label>From<input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label>
+    <label>To<input type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label>
+  </div>;
+  function downloadLinks(path: string, disabled = false) {
+    return <div className="report-downloads">
+      <a className={`secondary-button${disabled ? " disabled" : ""}`} href={disabled ? undefined : reportUrl(path, "csv")} aria-disabled={disabled}>Download CSV</a>
+      <a className={`secondary-button${disabled ? " disabled" : ""}`} href={disabled ? undefined : reportUrl(path, "xlsx")} aria-disabled={disabled}>Download Excel</a>
+    </div>;
+  }
+  return <main className="workspace-main">
+    <header className="page-heading"><div><p className="eyebrow">Control · Reports</p><h1>Statements & reconciliation</h1><p>Export vendor ledger statements and open bank-to-cash matches as CSV or Excel.</p></div></header>
+    {error && <section className="panel error-state" role="alert"><p>{error}</p></section>}
+    <div className="report-filter-bar">{filters}</div>
+    <section className="panel report-card">
+      <div><p className="eyebrow">Vendor ledger</p><h2>Vendor statement</h2><p>Includes balance forward, posted entries, signed changes, and running balances in integer paise.</p></div>
+      <label>Vendor<select value={vendorId} onChange={(event) => setVendorId(event.target.value)}><option value="">Select a vendor</option>{vendors.map((vendor) => <option value={vendor.id} key={vendor.id}>{vendor.name}</option>)}</select></label>
+      {downloadLinks("vendor-statement", !vendorId || (Boolean(from && to) && from > to))}
+    </section>
+    <section className="panel report-card">
+      <div><p className="eyebrow">Open balances</p><h2>Reconciliation</h2><p>Lists posted vendor bank and cash entries with matched, pending, and age amounts.</p></div>
+      {downloadLinks("reconciliation", Boolean(from && to) && from > to)}
+    </section>
+  </main>;
+}
+
 type DayCloseSummary = {
   date: string;
   status: "OPEN" | "COUNTED" | "APPROVED";
@@ -2719,7 +2763,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   else if (route === "parties") content = <PartyLedgersPage userRole={user?.role} />;
   else if (route === "approvals") content = <ReversalApprovals userRole={user?.role} />;
   else if (route === "day-close") content = <DayClosePage userRole={user?.role} />;
-  else if (route === "reports") content = <PendingFeaturePage title="Reports" eyebrow="Control" detail="Generate vendor statements and reconciliation reports." />;
+  else if (route === "reports") content = <ReportsPage />;
   else if (route === "audit") content = <AuditLogPage />;
   else if (route === "users") content = <UserManagement currentUserId={user?.id ?? ""} />;
   else if (route === "settings") content = <PendingFeaturePage title="Settings" eyebrow="Admin" detail="Configure ledger rules, alerts and thresholds." />;
