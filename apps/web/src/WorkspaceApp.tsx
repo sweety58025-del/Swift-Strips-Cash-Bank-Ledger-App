@@ -1619,11 +1619,148 @@ function ExchangesPage({ dateFilter, onDateFilterChange }: { dateFilter: DateFil
   const filtered = entries.filter((entry) => `${entry.vendorName} ${entry.reference} ${entry.type}`.toLowerCase().includes(query.toLowerCase()));
   return (
     <main className="workspace-main">
-      <header className="page-heading"><div><p className="eyebrow">Activity</p><h1>Exchanges</h1><p>Recent bank-transfer and cash-receipt legs</p></div><a className="primary-button" href="#exchange"><Plus size={16} /> New exchange</a></header>
+      <header className="page-heading"><div><p className="eyebrow">Activity</p><h1>Exchanges</h1><p>Recent bank-transfer and cash-receipt legs</p></div><div className="page-actions"><a className="secondary-button" href="#matching">Match transactions</a><a className="primary-button" href="#exchange"><Plus size={16} /> New exchange</a></div></header>
       {error && <div className="inline-error" role="alert">{error}</div>}
       <section className="panel table-panel"><div className="list-toolbar"><label className="inline-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search vendor, UTR or type" /></label><DateRangeControl value={dateFilter} onChange={onDateFilterChange} /></div>
         {loading ? <div className="list-skeleton"><div /><div /><div /></div> : !filtered.length ? <EmptyState title={query ? "No entries match" : `No exchanges for ${dateFilter.label.toLowerCase()}`} detail={query ? "Try another search." : "Choose a wider date range or create a new exchange."} action="New exchange" href="#exchange" /> : <div className="recent-table"><div className="recent-table-head"><span>Date</span><span>Vendor</span><span>Type</span><span>Amount</span><span>Status</span></div>{filtered.map((entry) => <a className="recent-table-row" href={`#vendor/${entry.vendorId}`} key={entry.id}><span>{new Date(entry.date).toLocaleDateString("en-IN")}</span><strong>{entry.vendorName}</strong><span className={`entry-type ${entry.type.toLowerCase()}`}>{entry.type}</span><strong className="amount-cell">{rupees(entry.amountPaise)}</strong><span className="status-pill">{entry.state.replaceAll("_", " ").toLowerCase()}</span></a>)}</div>}
       </section>
+    </main>
+  );
+}
+
+type MatchBankEntry = {
+  id: string;
+  vendorId: string;
+  vendorName: string;
+  direction: "OUT" | "IN";
+  date: string;
+  amountPaise: string;
+  utr: string;
+  purpose: string | null;
+  matchedPaise: string;
+  pendingPaise: string;
+  ageDays: number;
+};
+
+type MatchCashEntry = {
+  id: string;
+  vendorId: string;
+  vendorName: string;
+  bankDirection: "OUT" | "IN";
+  cashType: "CASH_RECEIPT" | "CASH_PAYMENT";
+  date: string;
+  amountPaise: string;
+  matchedPaise: string;
+  pendingPaise: string;
+  ageDays: number;
+};
+
+function ExchangeMatchingPage({ userRole }: { userRole?: UserRole }) {
+  const [bankEntries, setBankEntries] = useState<MatchBankEntry[]>([]);
+  const [cashEntries, setCashEntries] = useState<MatchCashEntry[]>([]);
+  const [selectedBankId, setSelectedBankId] = useState("");
+  const [selectedCashId, setSelectedCashId] = useState("");
+  const [amount, setAmount] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+
+  async function load() {
+    try {
+      setLoading(true);
+      setError("");
+      const result = await api("/api/exchange-matches");
+      setBankEntries(result.bankEntries);
+      setCashEntries(result.cashEntries);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to load pending matches");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => { void load(); }, []);
+  const selectedBank = bankEntries.find((entry) => entry.id === selectedBankId);
+  const compatibleCash = cashEntries.filter((entry) => selectedBank
+    && entry.vendorId === selectedBank.vendorId
+    && entry.bankDirection === selectedBank.direction);
+  const selectedCash = compatibleCash.find((entry) => entry.id === selectedCashId);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    setMessage("");
+    if (!selectedBank || !selectedCash) {
+      setError("Select one bank entry and a compatible cash entry for the same vendor.");
+      return;
+    }
+    let amountPaise: number;
+    try {
+      amountPaise = amountToPaise(amount);
+      if (amountPaise <= 0) throw new Error("Enter a match amount greater than zero.");
+      if (BigInt(amountPaise) > BigInt(selectedBank.pendingPaise)
+        || BigInt(amountPaise) > BigInt(selectedCash.pendingPaise)) {
+        throw new Error("Match amount exceeds the pending amount on one of the selected entries.");
+      }
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Enter a valid match amount.");
+      return;
+    }
+    try {
+      setSaving(true);
+      await api("/api/exchange-matches", {
+        method: "POST",
+        body: JSON.stringify({
+          bankEntryId: selectedBank.id,
+          ...(selectedCash.cashType === "CASH_RECEIPT"
+            ? { cashReceiptId: selectedCash.id }
+            : { cashMovementId: selectedCash.id }),
+          amountPaise,
+          idempotencyKey: crypto.randomUUID(),
+        }),
+      });
+      setMessage("Match saved. Matching does not change bank or cash balances.");
+      setSelectedCashId("");
+      setAmount("");
+      await load();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to save the match.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <main className="workspace-main">
+      <header className="page-heading"><div><p className="eyebrow">Reconciliation</p><h1>Match bank and cash</h1><p>Link explicit vendor bank and cash entries. Partial matches can be added more than once.</p></div><button className="secondary-button" type="button" onClick={() => void load()} disabled={loading}>Refresh</button></header>
+      {message && <div className="inline-success" role="status">{message}</div>}
+      {error && <div className="inline-error" role="alert">{error}</div>}
+      {loading ? <div className="list-skeleton"><div /><div /><div /></div> : (
+        <div className="vendor-detail-grid">
+          <section className="panel table-panel">
+            <div className="panel-heading"><div><p className="eyebrow">Unmatched amounts</p><h2>Bank entries</h2></div></div>
+            {!bankEntries.length ? <EmptyState title="No pending bank amounts" detail="Posted bank entries with an unallocated amount appear here." /> : (
+              <div className="vendor-table-wrap"><table className="data-table"><thead><tr><th>Select</th><th>Date / UTR</th><th>Vendor</th><th>Pending</th><th>Age</th></tr></thead><tbody>
+                {bankEntries.map((entry) => <tr key={entry.id}><td><input aria-label={`Select bank entry ${entry.utr}`} type="radio" name="bank-match" checked={selectedBankId === entry.id} onChange={() => { setSelectedBankId(entry.id); setSelectedCashId(""); }} /></td><td><strong>{entry.date} · {entry.utr}</strong><small>{entry.direction === "OUT" ? "Bank paid vendor" : "Bank received from vendor"}</small></td><td>{entry.vendorName}</td><td>{rupees(entry.pendingPaise)}</td><td>{entry.ageDays} days</td></tr>)}
+              </tbody></table></div>
+            )}
+          </section>
+          <section className="panel table-panel">
+            <div className="panel-heading"><div><p className="eyebrow">Same-vendor counterpart</p><h2>Cash entries</h2></div></div>
+            {!compatibleCash.length ? <EmptyState title={selectedBank ? "No compatible pending cash entries" : "Select a bank entry first"} detail="Outgoing bank payments match cash receipts; incoming bank receipts match cash payments." /> : (
+              <div className="vendor-table-wrap"><table className="data-table"><thead><tr><th>Select</th><th>Date / type</th><th>Vendor</th><th>Pending</th><th>Age</th></tr></thead><tbody>
+                {compatibleCash.map((entry) => <tr key={entry.id}><td><input aria-label={`Select cash entry ${entry.id}`} type="radio" name="cash-match" checked={selectedCashId === entry.id} onChange={() => setSelectedCashId(entry.id)} /></td><td><strong>{entry.date} · {entry.cashType === "CASH_RECEIPT" ? "Cash received" : "Cash paid"}</strong><small>{entry.cashType.replaceAll("_", " ")}</small></td><td>{entry.vendorName}</td><td>{rupees(entry.pendingPaise)}</td><td>{entry.ageDays} days</td></tr>)}
+              </tbody></table></div>
+            )}
+            {userRole === "OWNER" || userRole === "ACCOUNTS" ? <form className="opening-modal-form" onSubmit={(event) => void submit(event)}>
+              <label>Amount to match (₹)<input inputMode="decimal" value={amount} onChange={(event) => setAmount(event.target.value)} required /></label>
+              {selectedBank && selectedCash && <p className="opening-intro">Pending: bank {rupees(selectedBank.pendingPaise)} · cash {rupees(selectedCash.pendingPaise)}. Available since {Math.min(selectedBank.ageDays, selectedCash.ageDays)}–{Math.max(selectedBank.ageDays, selectedCash.ageDays)} days ago.</p>}
+              <button className="primary-button" type="submit" disabled={saving || !selectedBank || !selectedCash}>{saving ? "Saving…" : "Save match"}</button>
+            </form> : <p className="approval-note">CEO access is read-only. Ask Owner or Accounts to record a match.</p>}
+          </section>
+        </div>
+      )}
     </main>
   );
 }
@@ -2074,6 +2211,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
     dashboard: { title: "Dashboard", eyebrow: "Overview", detail: "Your ledger position at a glance" },
     vendors: { title: "Vendors", eyebrow: "Ledgers", detail: "Vendor balances and account records" },
     exchanges: { title: "Exchanges", eyebrow: "Ledgers", detail: "Transfers and cash receipts" },
+    matching: { title: "Matching", eyebrow: "Reconciliation", detail: "Match vendor bank and cash entries" },
     cash: { title: "Cash register", eyebrow: "Ledgers", detail: "Cash-in-hand activity and reconciliation" },
     custody: { title: "Custody", eyebrow: "Ledgers", detail: "Named cash custodian balances" },
     "custody/home": { title: "Home Custody", eyebrow: "Cash ledgers", detail: "Home cash balance, movements and activity" },
@@ -2090,6 +2228,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
     { title: "Ledgers", items: [
       { id: "vendors", label: "Vendors", icon: <Users size={18} /> },
       { id: "exchanges", label: "Exchanges", icon: <ArrowLeftRight size={18} /> },
+      { id: "matching", label: "Match entries", icon: <ArrowLeftRight size={18} /> },
       { id: "cash", label: "Cash register", icon: <Wallet size={18} /> },
     ] },
     { title: "Cash ledgers", items: [
@@ -2117,6 +2256,7 @@ export default function WorkspaceApp({ onSignOut }: { onSignOut: (expired?: bool
   else if (route === "custody") content = <CustodyPage userRole={user?.role} />;
   else if (route === "cash") content = <CustodyPage cashRegister userRole={user?.role} />;
   else if (route === "exchanges") content = <ExchangesPage dateFilter={dateFilter} onDateFilterChange={setDateFilter} />;
+  else if (route === "matching") content = <ExchangeMatchingPage userRole={user?.role} />;
   else if (route === "approvals") content = <ReversalApprovals userRole={user?.role} />;
   else if (route === "day-close") content = <PendingFeaturePage title="Day close" eyebrow="Control" detail="Reconcile physical cash counts and close the day." />;
   else if (route === "reports") content = <PendingFeaturePage title="Reports" eyebrow="Control" detail="Generate vendor statements and reconciliation reports." />;

@@ -13,6 +13,7 @@ import { resolve } from "node:path";
 import QRCode from "qrcode";
 import { describeVendorBalance, distributionRemainder, openingSignedPaise } from "./ledger";
 import { encryptVendorAccountNo, hashVendorAccountNo } from "./vendor-account-security";
+import { registerLedgerWorkflowRoutes } from "./ledger-workflows";
 
 const app = express();
 const pool = new pg.Pool({
@@ -3815,6 +3816,8 @@ app.get("/custody/entries", requireRole("OWNER", "CEO", "ACCOUNTS"), async (req,
     })),
   });
 });
+
+registerLedgerWorkflowRoutes(app, pool, requireRole, audit);
 
 if (webDistDir) {
   app.use(express.static(webDistDir, { index: false }));

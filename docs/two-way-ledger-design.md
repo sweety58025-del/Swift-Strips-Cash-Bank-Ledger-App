@@ -236,6 +236,9 @@ First-release routes (phase 5/6):
 - `GET /approvals/reversals` and `POST /reversals/:id/approve|reject` provide
   the Owner/CEO on-screen reversal decision queue. A request alone changes no
   balance.
+- `GET /exchange-matches` reports pending bank/cash amounts and age;
+  `POST /exchange-matches` records partial or many-to-many links without
+  changing either ledger balance.
 
 The following target routes remain deferred:
 
@@ -244,7 +247,6 @@ The following target routes remain deferred:
 - `GET /ledgers/:kind/:id` with date range, opening balance, pagination, CSV and
   printable output
 - `GET /trace/bank-entries/:id`, `GET /trace/cash-movements/:id`
-- `GET /exchange-matches`, `POST /exchange-matches`
 - `POST /entries/:id/reverse`, `GET /approvals/reversals`,
   `POST /reversals/:id/approve`, `POST /reversals/:id/reject`
 - `GET /day-close`, `POST /day-close/count`, `POST /day-close/:id/approve`,
@@ -257,7 +259,7 @@ First-release screens:
   return actions, transfer actions, CSV and print. A proven Exchange link may
   display its UTR; otherwise the row says `UTR not linked` or `unattributed`.
 - Owner Approvals: approve or reject a requested reversal with an explicit
-  rejection reason. Non-Owners cannot decide requests.
+  rejection reason. Only Owner or CEO can decide requests.
 
 Deferred screens:
 
@@ -268,7 +270,9 @@ Deferred screens:
 - Vendor, company bank, party/expense, and consolidated ledgers with opening
   balances, running totals, filters, CSV/Excel export, print, and mobile layouts.
 - Trace timeline from UTR/receipt through every lot movement to use/return.
-- Matching, approvals, day close, and reconciliation views.
+- Day close and reconciliation views.
+- Matching queue: pending amounts, age, vendor-compatible pair selection, and
+  partial/many-to-many match history.
 
 The existing design system and both themes remain. New pages are not implemented
 as placeholders after their phase is approved.
@@ -278,6 +282,9 @@ as placeholders after their phase is approved.
 - **Phase 7 — Reconciliation and Evidence:** G12 day-close count, difference,
   Owner approval and lock; G13 proof attachment and viewing. Phase 4 may add
   their storage tables, but it does not add their API routes or UI.
+- G2 partial/many-to-many vendor bank/cash matching and pending-age reporting
+  are implemented through explicit `BankEntry` and `ExchangeMatch` records.
+  Matching is a reconciliation link only and does not post money.
 - Phase 4 is shadow data only: it does not switch balance reads or writes to
   the new tables.
 - Phase 5/6 is limited to Home and Office cash: all money paths that affect
@@ -285,8 +292,8 @@ as placeholders after their phase is approved.
   the Home/Office statement reads the lot ledger. The dashboard and other
   ledgers are not switched in this release. Affected account and Cash Pool
   reconciliation must pass inside each write transaction.
-- G1 source-lot movement and G5 payment-linked partial returns are required in
-  this release. G2, G3, G4, G12, and G13 remain deferred; G12 and G13 are
+- G1 source-lot movement, G2 matching, and G5 payment-linked partial returns
+  are implemented. G3, G4, G12, and G13 remain deferred; G12 and G13 are
   assigned to Phase 7 — Reconciliation and Evidence.
 
 ## 5. Existing `TO_PAY` cash openings

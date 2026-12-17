@@ -67,9 +67,11 @@ describe("two-way ledger gap reproductions", () => {
     expect(clientQuery.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO "MovementLot"'))).toBe(true);
   });
 
-  it.fails("G2 (deferred: exchange matching in the first release): exposes partial exchange matching as a persisted API", async () => {
-    const response = await request(app).get("/exchanges/exchange-1/matches").set("x-test-role", "OWNER");
+  it("G2: exposes pending exchange match candidates with partial amounts and age", async () => {
+    const response = await request(app).get("/exchange-matches").set("x-test-role", "OWNER");
     expect(response.status).toBe(200);
+    expect(response.body).toHaveProperty("bankEntries");
+    expect(response.body).toHaveProperty("cashEntries");
   });
 
   it.fails("G3 (deferred: standalone bank ledger in the first release): exposes company-bank account ledger entries", async () => {
